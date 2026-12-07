@@ -1226,6 +1226,43 @@ TEST(TransportSelectorTest, ConfigBasedPolicySelection) {
     EXPECT_EQ(selector.select(ctx, transports).transport, HP_TCP);
 }
 
+TEST(TransportSelectorTest, MnnvlPreferenceRequiresExportedPeerBuffer) {
+    auto conf = std::make_shared<Config>();
+    json policy = {{"name", "peer"},
+                   {"segment_type", "memory"},
+                   {"transports", {"mnnvl", "rdma"}}};
+    conf->set("policy", json::array({policy}));
+    TransportSelector selector(conf);
+    auto mnnvl = std::make_shared<FakeTransport>(MNNVL);
+    auto rdma = std::make_shared<FakeTransport>(RDMA);
+    mnnvl->setGpuToGpu(true);
+    rdma->setGpuToGpu(true);
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    transports[MNNVL] = mnnvl;
+    transports[RDMA] = rdma;
+
+    std::vector<TransportType> registered = {RDMA};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.local_memory_type = ctx.remote_memory_type = MTYPE_CUDA;
+    ctx.buffer_transports = &registered;
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    EXPECT_EQ(selector.select(ctx, transports, 0, MNNVL).transport, UNSPEC);
+    rdma->setGpuToGpu(false);
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+    rdma->setGpuToGpu(true);
+    ctx.same_machine = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    ctx.local_segment = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, MNNVL);
+
+    ctx.local_segment = ctx.same_machine = false;
+    registered.push_back(MNNVL);
+    EXPECT_EQ(selector.select(ctx, transports).transport, MNNVL);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, RDMA);
+}
+
 TEST(TransportSelectorTest, PolicyCanPreferUb) {
     auto conf = std::make_shared<Config>();
     json policy;

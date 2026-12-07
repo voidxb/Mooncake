@@ -474,6 +474,17 @@ bool TransportSelector::isTransportAvailable(
         return false;
     }
 
+    // An explicit policy can list MNNVL even if the peer did not export
+    // this buffer. A different process on the same host also needs a handle.
+    if (type == MNNVL && context.segment_type == SegmentType::Memory &&
+        !context.local_segment &&
+        (!context.buffer_transports ||
+         std::find(context.buffer_transports->begin(),
+                   context.buffer_transports->end(),
+                   MNNVL) == context.buffer_transports->end())) {
+        return false;
+    }
+
     // MLU requires process-local addresses. XPU also supports a same-host
     // peer's buffer mapped into this process over IPC.
     if (type == MLU && !context.local_segment) return false;

@@ -16,6 +16,9 @@
 
 #include <glog/logging.h>
 
+#include <filesystem>
+#include <system_error>
+
 #include "tent/runtime/transfer_engine_impl.h"
 
 #define CAST(ptr) ((mooncake::tent::TransferEngineImpl*)ptr)
@@ -41,7 +44,12 @@ void tent_set_config(const char* key, const char* value) {
 tent_engine_t tent_create_engine() {
     auto config = std::make_shared<mooncake::tent::Config>();
     if (!tl_settings.path.empty()) {
-        auto status = config->load(tl_settings.path);
+        // As with MC_TENT_CONF, an existing path names a file. Otherwise
+        // preserve callers that already pass the JSON text to this C API.
+        std::error_code ec;
+        auto status = std::filesystem::exists(tl_settings.path, ec)
+                          ? config->loadFile(tl_settings.path)
+                          : config->load(tl_settings.path);
         if (!status.ok()) {
             LOG(WARNING) << "tent_create_engine: " << status.ToString()
                          << ", fallback to default config";

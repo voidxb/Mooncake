@@ -130,6 +130,8 @@ struct tent_memory_options {
 
 typedef struct tent_memory_options tent_memory_options_t;
 
+/* Use an existing file path or inline JSON for subsequent engines on this
+ * thread. An empty string clears the setting. */
 void tent_load_config_from_file(const char* path);
 
 void tent_set_config(const char* key, const char* value);

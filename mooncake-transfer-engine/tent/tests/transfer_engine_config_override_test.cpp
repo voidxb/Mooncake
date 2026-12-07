@@ -494,6 +494,33 @@ TEST(TransferEngineConfigOverrideTest, LegacyBoolEnvAcceptsNumericValues) {
     }
 }
 
+void expectCApiLoopbackConfig(const std::string& input) {
+    EnvVarGuard conf_guard("MC_TENT_CONF", "");
+    EnvVarGuard tcp_guard("MC_FORCE_TCP", "1");
+    // Only the explicit config supplies a usable address.
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kInvalidHostname);
+    tent_load_config_from_file(input.c_str());
+    std::unique_ptr<void, decltype(&tent_destroy_engine)> engine(
+        tent_create_engine(), tent_destroy_engine);
+    tent_load_config_from_file("");
+    ASSERT_TRUE(tent_available(engine.get()));
+    char address[64]{};
+    uint16_t port = 0;
+    ASSERT_EQ(tent_rpc_server_addr_port(engine.get(), address, sizeof(address),
+                                        &port),
+              0);
+    EXPECT_STREQ(address, kLoopbackHostname);
+}
+
+TEST(TransferEngineConfigOverrideTest, CApiLoadsExplicitConfigFile) {
+    TempConfigFile file(R"({"rpc_server_hostname":"127.0.0.1"})");
+    expectCApiLoopbackConfig(file.path());
+}
+
+TEST(TransferEngineConfigOverrideTest, CApiStillAcceptsInlineJson) {
+    expectCApiLoopbackConfig(R"({"rpc_server_hostname":"127.0.0.1"})");
+}
+
 TEST(TransferEngineConfigOverrideTest, InvalidConstructorFilePreventsStartup) {
     TempConfigFile file("{invalid-json");
     EnvVarGuard conf_guard("MC_TENT_CONF", "");
