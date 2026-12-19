@@ -63,6 +63,7 @@
 #include "config/shared_nvme_kv_config.h"
 #include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "owner_push_budget.h"
 
 namespace mooncake {
 
@@ -464,7 +465,8 @@ Client::Client(const std::string& local_hostname,
           ClientObjectChecksumConfig::IsEnabledAtFirstUse()),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
       write_thread_pool_(2),
-      task_thread_pool_(4) {
+      task_thread_pool_(4),
+      owner_push_budget_(store::OwnerPushBudget::FromEnvironment()) {
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -6845,6 +6847,67 @@ std::chrono::milliseconds OwnerPushWaitTimeout() {
     return timeout;
 }
 
+// Total bytes one gather request asks the owner to write. Used as the
+// reader-side admission request size. Returns nullopt on uint64 overflow.
+std::optional<uint64_t> GatherRequestBytes(
+    const std::vector<store::GatherReadRange>& ranges) {
+    uint64_t bytes = 0;
+    for (const auto& range : ranges) {
+        if (range.length > std::numeric_limits<uint64_t>::max() - bytes)
+            return std::nullopt;
+        bytes += range.length;
+    }
+    return bytes;
+}
+
+std::optional<uint64_t> GatherBatchRequestBytes(
+    const std::vector<store::GatherReadTarget>& targets) {
+    uint64_t bytes = 0;
+    for (const auto& target : targets) {
+        for (const auto& range : target.ranges) {
+            if (range.length > std::numeric_limits<uint64_t>::max() - bytes)
+                return std::nullopt;
+            bytes += range.length;
+        }
+    }
+    return bytes;
+}
+
+struct OwnerPushAdmission {
+    bool admitted = true;
+    std::shared_ptr<store::OwnerPushBudgetLease> lease;
+};
+
+// Admits one gather request against the reader's owner-push byte budget. The
+// caller must not start the RPC when |admitted| is false.
+OwnerPushAdmission AdmitOwnerPush(store::OwnerPushBudget& budget,
+                                  const std::string& owner,
+                                  std::optional<uint64_t> owner_window,
+                                  uint64_t request_bytes) {
+    OwnerPushAdmission admission;
+    if (!request_bytes) return admission;
+    if (!owner_window || *owner_window == 0) {
+        // Owners from before the info RPC cannot tell us how much they may
+        // have in flight. Never guess a window: observe mode still admits the
+        // request, enforce mode fails closed.
+        if (budget.observeOnly()) {
+            LOG_FIRST_N(WARNING, 8)
+                << "Owner-push reader budget enabled but owner " << owner
+                << " does not report its in-flight window; admitting without "
+                   "a reservation in observe mode";
+            return admission;
+        }
+        LOG_FIRST_N(WARNING, 8)
+            << "Owner-push reader budget enabled but owner " << owner
+            << " does not report its in-flight window; rejecting request";
+        admission.admitted = false;
+        return admission;
+    }
+    admission.lease = budget.Acquire(owner, *owner_window, request_bytes);
+    admission.admitted = static_cast<bool>(admission.lease);
+    return admission;
+}
+
 }  // namespace
 
 std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
@@ -6871,6 +6934,8 @@ std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
         if (resolved != peer.endpoint) {
             peer.clients.clear();
             peer.prewarm_retry_at = {};
+            peer.owner_window_known = false;
+            peer.owner_window_bytes.reset();
         }
         peer.endpoint = resolved;
         peer.refresh_at = now + std::chrono::seconds(resolved.empty() ? 5 : 30);
@@ -6928,12 +6993,23 @@ std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
                 client->setOnRelease([weak] {
                     if (auto peer = weak.lock()) peer->cv.notify_all();
                 });
+                const auto owner_window = client->ownerWindowBytes();
                 {
                     std::lock_guard lock(peer->mutex);
                     if (peer->stopping || peer->endpoint != target) {
                         peer->prewarming = false;
                         peer->cv.notify_all();
                         return;
+                    }
+                    if (!peer->owner_window_known) {
+                        peer->owner_window_known = true;
+                        peer->owner_window_bytes = owner_window;
+                        if (!owner_window)
+                            VLOG(1) << "Owner-push owner window unavailable; "
+                                       "owner="
+                                    << owner << " gather=" << target
+                                    << " (reader budget will fail closed in "
+                                       "enforce mode)";
                     }
                     peer->clients.push_back(std::move(client));
                     peer->cv.notify_all();
@@ -6966,11 +7042,28 @@ std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
         if (chosen) chosen->release();
         return std::nullopt;
     }
+    const std::optional<uint64_t> owner_window = peer.owner_window_bytes;
     // The in-flight slot is reserved under the lock; start the RPC outside it
     // so executor handoff never serializes other readers of this owner.
     lock.unlock();
+    std::shared_ptr<store::OwnerPushBudgetLease> budget_lease;
+    if (owner_push_budget_) {
+        const auto request_bytes = GatherRequestBytes(ranges);
+        if (!request_bytes) {
+            chosen->release();
+            return std::nullopt;
+        }
+        auto admission = AdmitOwnerPush(*owner_push_budget_, endpoint,
+                                        owner_window, *request_bytes);
+        if (!admission.admitted) {
+            chosen->release();
+            return std::nullopt;
+        }
+        budget_lease = std::move(admission.lease);
+    }
     return chosen->submitReservedGatherRead(ranges, destination, capacity,
-                                            transfer_engine_, direct);
+                                            transfer_engine_, direct,
+                                            std::move(budget_lease));
 }
 
 std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
@@ -6997,6 +7090,8 @@ std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
         if (resolved != peer.endpoint) {
             peer.clients.clear();
             peer.prewarm_retry_at = {};
+            peer.owner_window_known = false;
+            peer.owner_window_bytes.reset();
         }
         peer.endpoint = resolved;
         peer.refresh_at = now + std::chrono::seconds(resolved.empty() ? 5 : 30);
@@ -7053,12 +7148,23 @@ std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
                 client->setOnRelease([weak] {
                     if (auto peer = weak.lock()) peer->cv.notify_all();
                 });
+                const auto owner_window = client->ownerWindowBytes();
                 {
                     std::lock_guard lock(peer->mutex);
                     if (peer->stopping || peer->endpoint != target) {
                         peer->prewarming = false;
                         peer->cv.notify_all();
                         return;
+                    }
+                    if (!peer->owner_window_known) {
+                        peer->owner_window_known = true;
+                        peer->owner_window_bytes = owner_window;
+                        if (!owner_window)
+                            VLOG(1) << "Owner-push owner window unavailable; "
+                                       "owner="
+                                    << owner << " gather=" << target
+                                    << " (reader budget will fail closed in "
+                                       "enforce mode)";
                     }
                     peer->clients.push_back(std::move(client));
                     peer->cv.notify_all();
@@ -7090,8 +7196,25 @@ std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
         if (chosen) chosen->release();
         return std::nullopt;
     }
+    const std::optional<uint64_t> owner_window = peer.owner_window_bytes;
     lock.unlock();
-    return chosen->submitReservedGatherReadBatch(targets, transfer_engine_);
+    std::shared_ptr<store::OwnerPushBudgetLease> budget_lease;
+    if (owner_push_budget_) {
+        const auto request_bytes = GatherBatchRequestBytes(targets);
+        if (!request_bytes) {
+            chosen->release();
+            return std::nullopt;
+        }
+        auto admission = AdmitOwnerPush(*owner_push_budget_, endpoint,
+                                        owner_window, *request_bytes);
+        if (!admission.admitted) {
+            chosen->release();
+            return std::nullopt;
+        }
+        budget_lease = std::move(admission.lease);
+    }
+    return chosen->submitReservedGatherReadBatch(targets, transfer_engine_,
+                                                 std::move(budget_lease));
 }
 
 }  // namespace mooncake

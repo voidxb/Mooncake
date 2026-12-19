@@ -377,6 +377,13 @@ struct RpcClientIoEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MC_TE_RPC_CLIENT_IO_THREADS);
 };
 
+struct OwnerPushBudgetEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_OWNER_PUSH_READER_BUDGET_BYTES);
+    MC_DEFINE_ENV_VAR(uint32_t, MC_STORE_OWNER_PUSH_READER_MAX_OWNERS);
+    MC_DEFINE_ENV_VAR(int64_t, MC_STORE_OWNER_PUSH_BUDGET_WAIT_MS);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_OWNER_PUSH_BUDGET_OBSERVE);
+};
+
 #undef MC_DEFINE_ENV_VAR
 
 }  // namespace mooncake

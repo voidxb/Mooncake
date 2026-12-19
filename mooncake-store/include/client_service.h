@@ -32,6 +32,10 @@
 
 namespace mooncake {
 
+namespace store {
+class OwnerPushBudget;
+}
+
 class NvmeKvObjectStore;
 class SharedNvmeKvBackend;
 struct SharedKvIORequest;
@@ -1249,6 +1253,11 @@ class Client {
         size_t target_clients = 8;
         bool prewarming = false;
         bool stopping = false;
+        // The owner's app-level in-flight window, queried once per endpoint
+        // from the first prewarmed connection. Nullopt means the owner does
+        // not expose it (an older build).
+        bool owner_window_known = false;
+        std::optional<uint64_t> owner_window_bytes;
     };
     std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
         gather_clients_;
@@ -1392,6 +1401,9 @@ class Client {
     // Task thread pool for async task execution
     ThreadPool task_thread_pool_;
     std::atomic<bool> task_running_{true};
+
+    // Reader-side admission control for owner-push bytes; null when disabled.
+    std::shared_ptr<store::OwnerPushBudget> owner_push_budget_;
 
     // Task polling configuration
     static constexpr size_t kTaskBatchSize =

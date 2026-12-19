@@ -13,6 +13,8 @@
 #include "types.h"
 
 namespace mooncake::store {
+class OwnerPushBudgetLease;
+
 struct GatherReadRange {
     uint64_t offset;  // Absolute address in a mounted CPU Store segment.
     uint64_t length;
@@ -218,6 +220,10 @@ class GatherReadClient {
     ~GatherReadClient();
     bool available() const;
     bool retired() const;
+    // The owner's app-level in-flight window (workers * chunk * depth),
+    // queried once when the connection is opened. Returns nullopt when the
+    // owner does not expose the info RPC (an older build).
+    std::optional<uint64_t> ownerWindowBytes() const;
     // Concatenate ranges in their supplied order, including duplicates.
     // destination must be registered with remote_accessible=true in engine.
     // destination_lifetime must keep both allocation and registration alive;
@@ -226,14 +232,16 @@ class GatherReadClient {
     GatherReadOperation submitGatherRead(
         const std::vector<GatherReadRange>& ranges, void* destination,
         size_t destination_capacity, std::shared_ptr<void> destination_lifetime,
-        bool direct = false);
+        bool direct = false,
+        std::shared_ptr<OwnerPushBudgetLease> budget_lease = nullptr);
 
     // Submit several independent destination runs through one RPC and one
     // session sequence. The returned operation owns destination_lifetime until
     // every target has drained.
     GatherReadBatchOperation submitGatherReadBatch(
         const std::vector<GatherReadTarget>& targets,
-        std::shared_ptr<void> destination_lifetime);
+        std::shared_ptr<void> destination_lifetime,
+        std::shared_ptr<OwnerPushBudgetLease> budget_lease = nullptr);
 
     // Reserve the single in-flight slot up front so callers can pick a client
     // under their own lock and start the RPC without holding it. Every
@@ -242,10 +250,12 @@ class GatherReadClient {
     GatherReadOperation submitReservedGatherRead(
         const std::vector<GatherReadRange>& ranges, void* destination,
         size_t destination_capacity, std::shared_ptr<void> destination_lifetime,
-        bool direct = false);
+        bool direct = false,
+        std::shared_ptr<OwnerPushBudgetLease> budget_lease = nullptr);
     GatherReadBatchOperation submitReservedGatherReadBatch(
         const std::vector<GatherReadTarget>& targets,
-        std::shared_ptr<void> destination_lifetime);
+        std::shared_ptr<void> destination_lifetime,
+        std::shared_ptr<OwnerPushBudgetLease> budget_lease = nullptr);
     void release();
 
     // Called after an in-flight operation releases the connection (success,
