@@ -285,6 +285,12 @@ Status MultiTransport::tryFreeBatchID(
     bool busy = false;
     for (size_t task_id = 0; task_id < task_count; task_id++) {
         auto& task = batch_desc.task_list[task_id];
+        if (__atomic_load_n(&task.outcome_unknown, __ATOMIC_ACQUIRE)) {
+            // Never reclaim a batch that may still own DMA in hardware.
+            return Status::BatchOutcomeUnknown(
+                "BatchID has an outcome-unknown task and is permanently "
+                "quarantined");
+        }
         if (__atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE)) {
             // Event-driven completion can finish a task without a poll
             // (e.g. mooncake-store waits on completion_cv, then frees the
@@ -298,8 +304,14 @@ Status MultiTransport::tryFreeBatchID(
         }
         TransferStatus status;
         Status query_status = getTransferStatus(batch_id, task_id, status);
+        if (query_status.IsBatchOutcomeUnknown()) return query_status;
         if (!query_status.ok()) {
             return query_status;
+        }
+        if (status.s == Transport::TransferStatusEnum::OUTCOME_UNKNOWN) {
+            return Status::BatchOutcomeUnknown(
+                "BatchID has an outcome-unknown task and is permanently "
+                "quarantined");
         }
         // A terminal transfer status only means the task published completion;
         // the completion callback may still be unwinding while holding raw
@@ -522,6 +534,15 @@ void MultiTransport::deferredCleanupLoop() {
             Status status = tryFreeBatchID(it->first, it->second);
             if (status.ok()) {
                 it = deferred_cleanup_batches_.erase(it);
+            } else if (status.IsBatchOutcomeUnknown()) {
+                // The batch may still own DMA in hardware. Stop watching it,
+                // but leave the descriptor, slices, and user buffers alive
+                // for the process lifetime.
+                LOG(WARNING) << "Retaining outcome-unknown batch "
+                             << it->first
+                             << " for process lifetime; deferred cleanup "
+                                "stopped";
+                it = deferred_cleanup_batches_.erase(it);
             } else if (!status.IsBatchBusy()) {
                 // A permanent error (e.g. a stale task reference) will never
                 // resolve on retry; drop the entry instead of polling forever.
@@ -569,7 +590,8 @@ void MultiTransport::recordTaskEnd(Transport::TransferTask& task,
     if (status.s != Transport::TransferStatusEnum::COMPLETED &&
         status.s != Transport::TransferStatusEnum::FAILED &&
         status.s != Transport::TransferStatusEnum::CANCELED &&
-        status.s != Transport::TransferStatusEnum::TIMEOUT) {
+        status.s != Transport::TransferStatusEnum::TIMEOUT &&
+        status.s != Transport::TransferStatusEnum::OUTCOME_UNKNOWN) {
         return;
     }
     // A task refused before any slice was created reads as COMPLETED with 0
@@ -610,7 +632,9 @@ void MultiTransport::recordFinishedTask(Transport::TransferTask& task) {
     TransferStatus status;
     status.s = static_cast<Transport::TransferStatusEnum>(
         __atomic_load_n(&task.end_status, __ATOMIC_RELAXED));
-    if (status.s == Transport::TransferStatusEnum::WAITING) {
+    if (__atomic_load_n(&task.outcome_unknown, __ATOMIC_ACQUIRE)) {
+        status.s = Transport::TransferStatusEnum::OUTCOME_UNKNOWN;
+    } else if (status.s == Transport::TransferStatusEnum::WAITING) {
         // No completion callback saved the outcome; the slice counters hold
         // it once they are complete.
         const uint64_t failed =
@@ -958,12 +982,16 @@ Status MultiTransport::getTransferStatus(BatchID batch_id, size_t task_id,
         __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
     uint64_t failed_slice_count =
         __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+    const bool outcome_unknown =
+        __atomic_load_n(&task.outcome_unknown, __ATOMIC_ACQUIRE);
     // Completion counters publish the byte updates made by
     // Slice::markSuccess().
     status.transferred_bytes =
         __atomic_load_n(&task.transferred_bytes, __ATOMIC_RELAXED);
     assert(task.slice_count);
-    if (success_slice_count + failed_slice_count == task.slice_count) {
+    if (outcome_unknown) {
+        status.s = Transport::TransferStatusEnum::OUTCOME_UNKNOWN;
+    } else if (success_slice_count + failed_slice_count == task.slice_count) {
         if (failed_slice_count) {
             status.s = Transport::TransferStatusEnum::FAILED;
         } else {
@@ -1074,6 +1102,9 @@ Status MultiTransport::getScatterRequestStatuses(
         __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
     const auto failed_count =
         __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&task.outcome_unknown, __ATOMIC_ACQUIRE))
+        return Status::BatchOutcomeUnknown(
+            "Grouped scatter task has outcome-unknown slices");
     if (success_count + failed_count != task.slice_count)
         return Status::InvalidArgument("Grouped scatter task is not complete");
 
@@ -1107,6 +1138,12 @@ Status MultiTransport::getBatchTransferStatus(BatchID batch_id,
     const size_t task_count = batch_desc.task_list.size();
     status.transferred_bytes = 0;
 
+    if (batch_desc.has_outcome_unknown.load(std::memory_order_acquire)) {
+        status.s = Transport::TransferStatusEnum::OUTCOME_UNKNOWN;
+        status.transferred_bytes = batch_desc.settledTransferredBytes();
+        return Status::OK();
+    }
+
     if (batch_desc.status_cached.load(std::memory_order_acquire) ||
         task_count == 0) {
         status.s = Transport::TransferStatusEnum::COMPLETED;
@@ -1134,6 +1171,7 @@ Status MultiTransport::getBatchTransferStatus(BatchID batch_id,
 
     size_t success_count = 0;
     bool any_failed = false;
+    bool any_unknown = false;
     for (size_t task_id = 0; task_id < task_count; task_id++) {
         // Once a failure is seen, the walk continues only to record metrics
         // for tasks that finished later. Tasks already recorded have nothing
@@ -1149,19 +1187,30 @@ Status MultiTransport::getBatchTransferStatus(BatchID batch_id,
         auto ret = getTransferStatus(batch_id, task_id, task_status);
 
         if (!ret.ok()) {
-            status.s = Transport::TransferStatusEnum::FAILED;
+            status.s = ret.IsBatchOutcomeUnknown()
+                           ? Transport::TransferStatusEnum::OUTCOME_UNKNOWN
+                           : Transport::TransferStatusEnum::FAILED;
             return Status::OK();
         }
 
         if (task_status.s == Transport::TransferStatusEnum::COMPLETED) {
             status.transferred_bytes += task_status.transferred_bytes;
             success_count++;
+        } else if (task_status.s ==
+                   Transport::TransferStatusEnum::OUTCOME_UNKNOWN) {
+            any_unknown = true;
+            any_failed = true;
+            if (!metricsEnabled()) break;
         } else if (task_status.s == Transport::TransferStatusEnum::FAILED ||
                    task_status.s == Transport::TransferStatusEnum::TIMEOUT) {
             any_failed = true;
             // With metrics, keep going so every finished task is recorded.
             if (!metricsEnabled()) break;
         }
+    }
+    if (any_unknown) {
+        status.s = Transport::TransferStatusEnum::OUTCOME_UNKNOWN;
+        return Status::OK();
     }
     if (any_failed) {
         status.s = Transport::TransferStatusEnum::FAILED;

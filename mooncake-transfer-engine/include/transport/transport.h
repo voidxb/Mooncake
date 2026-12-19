@@ -101,7 +101,10 @@ class Transport {
         CANCELED,
         COMPLETED,
         TIMEOUT,
-        FAILED
+        FAILED,
+        // The request may have reached the NIC, but no terminal completion can
+        // be observed. Never retry or release its resources.
+        OUTCOME_UNKNOWN
     };
 
     struct TransferStatus {
@@ -182,7 +185,14 @@ class Transport {
     // Slice must be allocated on heap, as it will delete self on markSuccess
     // or markFailed.
     struct Slice {
-        enum SliceStatus { PENDING, POSTED, SUCCESS, TIMEOUT, FAILED };
+        enum SliceStatus {
+            PENDING,
+            POSTED,
+            SUCCESS,
+            TIMEOUT,
+            FAILED,
+            OUTCOME_UNKNOWN
+        };
 
         struct RdmaCompletionToken {
             uint64_t endpoint_id;
@@ -207,6 +217,11 @@ class Transport {
         std::string source_location;
         SliceStatus status;
         SliceTaskPtr task;
+        // A provider completion and the per-CQ quarantine detector can race.
+        // Claiming the terminal publish exactly once keeps task counters
+        // coherent. A plain byte with atomic builtins avoids adding a
+        // non-copyable atomic member to the union-containing slice layout.
+        volatile uint8_t terminal_state = 0;
         // EFA/CXI's libfabric MR keys are 64-bit (fi_mr_key()); RDMA verbs keys
         // are 32-bit. Use a scoped alias so the width is defined in one place.
 #if defined(USE_EFA) || defined(USE_CXI)
@@ -246,6 +261,7 @@ class Transport {
                 RdmaEndPoint *endpoint;  // Endpoint used for this transfer
                 RdmaCompletionToken auto_gid_token;
                 int qp_index;
+                int cq_index;
             } rdma;
             struct {
                 uint64_t dest_addr;
@@ -314,6 +330,7 @@ class Transport {
             // slice->status is transport-internal, not a terminal channel,
             // so its store may stay outside the pin.
             CompletionCallbackPin pin(task);
+            if (!claimTerminal()) return;
             status = Slice::SUCCESS;
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->transferred_bytes, length, __ATOMIC_RELAXED);
@@ -327,6 +344,7 @@ class Transport {
 
         void markFailed() {
             CompletionCallbackPin pin(task);
+            if (!claimTerminal()) return;
             status = Slice::FAILED;
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
@@ -345,6 +363,28 @@ class Transport {
             finishIfComplete(t, state, /*record_failure=*/!event_batch);
         }
 
+        // The transport has lost the ability to prove whether this WR reached
+        // memory. Count it as terminal for status polling, but keep the task
+        // and every backing resource alive: freeBatchID() treats this state as
+        // a permanent resource quarantine regardless of completion flags.
+        void markOutcomeUnknown() {
+            CompletionCallbackPin pin(task);
+            if (!claimTerminal()) return;
+            status = Slice::OUTCOME_UNKNOWN;
+            TransferTask *t = task.load(std::memory_order_acquire);
+            __atomic_store_n(&t->outcome_unknown, true, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&t->unknown_slice_count, 1, __ATOMIC_ACQ_REL);
+            if (t->batch_id) {
+                auto &batch_desc = toBatchDesc(t->batch_id);
+                batch_desc.has_failure.store(true, std::memory_order_release);
+                batch_desc.has_outcome_unknown.store(true,
+                                                      std::memory_order_release);
+            }
+            const uint64_t state =
+                __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
+            finishIfComplete(t, state);
+        }
+
         static void unsealTaskSubmission(TransferTask *task) {
             __atomic_store_n(&task->completion_state, 0, __ATOMIC_RELEASE);
         }
@@ -359,6 +399,11 @@ class Transport {
         volatile int64_t ts;
 
        private:
+        bool claimTerminal() {
+            return __atomic_exchange_n(&terminal_state, 1,
+                                       __ATOMIC_ACQ_REL) == 0;
+        }
+
         // Stamp the completion time for metrics. No-op unless collection
         // was enabled before submit (start_time is left at 0 otherwise).
         // Does not set is_finished.
@@ -369,11 +414,14 @@ class Transport {
                 &task->end_ticks,
                 std::chrono::steady_clock::now().time_since_epoch().count(),
                 __ATOMIC_RELAXED);
+            const bool unknown = __atomic_load_n(&task->outcome_unknown,
+                                                 __ATOMIC_ACQUIRE);
             const bool failed = __atomic_load_n(&task->failed_slice_count,
                                                 __ATOMIC_ACQUIRE) != 0;
             __atomic_store_n(&task->end_status,
-                             failed ? TransferStatusEnum::FAILED
-                                    : TransferStatusEnum::COMPLETED,
+                             unknown ? TransferStatusEnum::OUTCOME_UNKNOWN
+                                     : failed ? TransferStatusEnum::FAILED
+                                              : TransferStatusEnum::COMPLETED,
                              __ATOMIC_RELAXED);
 #else
             (void)task;
@@ -511,6 +559,11 @@ class Transport {
                 slice->from_cache = true;
             }
 
+            // A cached slice may have been quarantined in a previous use.
+            // Nothing else can own it while it sits in this thread-local free
+            // list, so clearing the terminal claim is safe here.
+            slice->terminal_state = 0;
+
             return slice;
         }
 
@@ -550,6 +603,8 @@ class Transport {
         volatile uint64_t slice_count = 0;
         volatile uint64_t success_slice_count = 0;
         volatile uint64_t failed_slice_count = 0;
+        volatile uint64_t unknown_slice_count = 0;
+        volatile bool outcome_unknown = false;
         // Keep handshake state on the same cacheline as the CQ counters.
         // markSuccess RMWs success_slice_count and completion_state; if
         // completion_state sat past offset 64 those would bounce two lines
@@ -650,6 +705,9 @@ class Transport {
 
         // Track batch progress and notifies waiters
         std::atomic<bool> has_failure{false};
+        // Any slice on a quarantined HCA has an unknowable DMA outcome. The
+        // batch remains allocated for the rest of the process lifetime.
+        std::atomic<bool> has_outcome_unknown{false};
         std::atomic<bool> is_finished{
             false};  // Completion flag for wait predicate
         // Completion events do not populate the status-query byte cache.
@@ -724,6 +782,9 @@ class Transport {
         uint64_t settledTransferredBytes() const {
             uint64_t bytes = 0;
             for (const auto &task : task_list) {
+                if (__atomic_load_n(&task.outcome_unknown,
+                                    __ATOMIC_ACQUIRE))
+                    continue;
                 if (__atomic_load_n(&task.failed_slice_count,
                                     __ATOMIC_ACQUIRE) != 0)
                     continue;
@@ -739,9 +800,11 @@ class Transport {
         void publishTerminalSnapshot() {
             if (terminal_notify == nullptr) return;
             TransferStatus status;
-            status.s = has_failure.load(std::memory_order_acquire)
-                           ? TransferStatusEnum::FAILED
-                           : TransferStatusEnum::COMPLETED;
+            status.s = has_outcome_unknown.load(std::memory_order_acquire)
+                           ? TransferStatusEnum::OUTCOME_UNKNOWN
+                           : has_failure.load(std::memory_order_acquire)
+                                 ? TransferStatusEnum::FAILED
+                                 : TransferStatusEnum::COMPLETED;
             status.transferred_bytes = settledTransferredBytes();
             terminal_notify(terminal_notify_ctx, id, status);
         }
@@ -827,6 +890,11 @@ class Transport {
     // without losing caller-thread context or execution dependencies?
     // This does not strengthen ordinary failure, timeout or cleanup semantics.
     virtual bool supportsParallelBatchSubmit() const { return false; }
+
+    // False when the transport has no usable data-plane device. RDMA uses
+    // this to expose a permanently quarantined HCA set to owner-push gather
+    // and Store readiness. Other transports remain always usable.
+    virtual bool hasUsableDevice() const { return true; }
 
    protected:
     virtual int install(std::string &local_server_name,

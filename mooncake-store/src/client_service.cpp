@@ -499,7 +499,7 @@ Client::~Client() {
         storage_heartbeat_thread_.join();
     }
     // The heartbeat thread has drained any in-flight gather refresh.
-    if (!gather_endpoint_.empty()) {
+    if (gather_endpoint_published_.load() && !gather_endpoint_.empty()) {
         (void)master_client_.PublishGatherEndpoint(GetSegmentEndpoint(),
                                                    gather_endpoint_, true);
     }
@@ -520,7 +520,10 @@ Client::~Client() {
     task_thread_pool_.stop();
 
     // Unmount callbacks must finish before the service and sources are drained.
-    gather_service_.reset();
+    {
+        std::lock_guard<std::mutex> lock(gather_service_mutex_);
+        gather_service_.reset();
+    }
     gather_clients_.clear();
 
     // Make copies to avoid modifying while iterating
@@ -557,12 +560,14 @@ Client::~Client() {
     }
 
     // Unregister gracefully unmounting segments: master already has timer
+    std::vector<UUID> retained_unmount_ids;
     for (auto& segment : gracefully_unmounting_segments_copy) {
         int rc = transfer_engine_->unregisterLocalMemory(
             reinterpret_cast<void*>(segment.base));
         if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
             LOG(ERROR) << "Failed to unregister transfer buffer in destructor: "
                        << rc;
+            retained_unmount_ids.push_back(segment.id);
         }
     }
 
@@ -574,6 +579,14 @@ Client::~Client() {
     }
 
     for (auto& entry : graceful_cleanup_callbacks) {
+        if (std::find(retained_unmount_ids.begin(), retained_unmount_ids.end(),
+                      entry.first) != retained_unmount_ids.end()) {
+            LOG(ERROR) << "Retaining quarantined graceful-unmount segment "
+                       << entry.first
+                       << " and skipping caller cleanup to protect an "
+                          "outcome-unknown DMA buffer";
+            continue;
+        }
         if (entry.second) {
             entry.second(entry.first);
         }
@@ -583,6 +596,11 @@ Client::~Client() {
     hot_cache_handler_.reset();
     UnregisterLocalHotCacheMemory();
     hot_cache_.reset();
+}
+
+bool Client::is_data_plane_healthy() const {
+    std::lock_guard<std::mutex> lock(gather_service_mutex_);
+    return !gather_service_ || gather_service_->healthy();
 }
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
@@ -4251,8 +4269,12 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
         return tl::unexpected(err);
     }
 
-    if (gather_service_)
-        gather_service_->removeSource(reinterpret_cast<void*>(it->second.base));
+    {
+        std::lock_guard<std::mutex> service_lock(gather_service_mutex_);
+        if (gather_service_)
+            gather_service_->removeSource(
+                reinterpret_cast<void*>(it->second.base));
+    }
     int rc = transfer_engine_->unregisterLocalMemory(
         reinterpret_cast<void*>(it->second.base));
     if (rc != 0) {
@@ -4364,6 +4386,8 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                  .RuntimeAccelerators()
                  .FindDeviceForPointer(buffer)) {
             try {
+                std::lock_guard<std::mutex> service_lock(
+                    gather_service_mutex_);
                 if (!gather_service_) {
                     auto options = store::GatherReadOptions{};
                     if (const char* value =
@@ -4389,8 +4413,9 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                         service->port());
                     // Let the initial publish finish before heartbeats can
                     // see the endpoint and schedule a refresh.
-                    (void)master_client_.PublishGatherEndpoint(
+                    auto published = master_client_.PublishGatherEndpoint(
                         GetSegmentEndpoint(), gather_endpoint);
+                    gather_endpoint_published_.store(published.has_value());
                     gather_service_ = std::move(service);
                     std::lock_guard<std::mutex> endpoint_lock(
                         gather_endpoint_mutex_);
@@ -4404,8 +4429,12 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
         auto mount_result = master_client_.MountSegment(segment);
         if (!mount_result) {
             ErrorCode err = mount_result.error();
-            if (gather_service_)
-                gather_service_->removeSource(const_cast<void*>(buffer));
+            {
+                std::lock_guard<std::mutex> service_lock(
+                    gather_service_mutex_);
+                if (gather_service_)
+                    gather_service_->removeSource(const_cast<void*>(buffer));
+            }
             LOG(ERROR) << "mount_segment_to_master_failed base=" << buffer
                        << " size=" << size << ", error=" << err;
             return tl::unexpected(err);
@@ -4496,28 +4525,55 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
 
     if (removed) {
         std::function<void(const UUID&)> cleanup_callback;
+        bool unregister_failed = false;
         {
             std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
             auto it = gracefully_unmounting_segments_.find(segment_id);
             if (it != gracefully_unmounting_segments_.end()) {
-                if (gather_service_)
-                    gather_service_->removeSource(
-                        reinterpret_cast<void*>(it->second.base));
+                {
+                    std::lock_guard<std::mutex> service_lock(
+                        gather_service_mutex_);
+                    if (gather_service_)
+                        gather_service_->removeSource(
+                            reinterpret_cast<void*>(it->second.base));
+                }
                 int rc = transfer_engine_->unregisterLocalMemory(
                     reinterpret_cast<void*>(it->second.base));
                 if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
                     LOG(ERROR)
                         << "Failed to unregister TE MR for graceful unmount: "
                         << rc;
+                    // An outcome-unknown owner WRITE may still reference this
+                    // MR. Keep the segment and its cleanup callback alive;
+                    // retry a bounded number of times rather than freeing the
+                    // backing memory underneath the NIC.
+                    unregister_failed = true;
+                } else {
+                    gracefully_unmounting_segments_.erase(it);
                 }
-                gracefully_unmounting_segments_.erase(it);
             }
-            auto callback_it =
-                graceful_unmount_cleanup_callbacks_.find(segment_id);
-            if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
-                cleanup_callback = std::move(callback_it->second);
-                graceful_unmount_cleanup_callbacks_.erase(callback_it);
+            if (!unregister_failed) {
+                auto callback_it =
+                    graceful_unmount_cleanup_callbacks_.find(segment_id);
+                if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
+                    cleanup_callback = std::move(callback_it->second);
+                    graceful_unmount_cleanup_callbacks_.erase(callback_it);
+                }
             }
+        }
+        if (unregister_failed) {
+            if (retry_left > 0) {
+                try {
+                    task_thread_pool_.enqueue(
+                        [this, segment_id, retry_left]() {
+                            OnGracefulUnmountTimer(segment_id, retry_left - 1);
+                        });
+                } catch (const std::runtime_error& e) {
+                    VLOG(1) << "Skip graceful unmount retry enqueue: "
+                            << e.what();
+                }
+            }
+            return;
         }
         if (cleanup_callback) {
             cleanup_callback(segment_id);
@@ -6332,20 +6388,75 @@ void Client::StorageHeartbeatThreadMain() {
                     endpoint = gather_endpoint_;
                 }
                 if (!endpoint.empty()) {
-                    gather_refresh_done.store(false);
-                    gather_refresh_thread =
-                        std::thread([this, endpoint = std::move(endpoint),
-                                     &gather_refresh_done] {
-                            try {
-                                (void)master_client_.PublishGatherEndpoint(
-                                    GetSegmentEndpoint(), endpoint);
-                            } catch (const std::exception& e) {
-                                LOG(WARNING)
-                                    << "Failed to refresh gather endpoint: "
-                                    << e.what();
-                            }
-                            gather_refresh_done.store(true);
-                        });
+                    const bool data_plane_healthy = is_data_plane_healthy();
+                    const bool published = gather_endpoint_published_.load();
+                    if (!data_plane_healthy && published) {
+                        gather_refresh_done.store(false);
+                        gather_refresh_thread =
+                            std::thread([this, endpoint = std::move(endpoint),
+                                         &gather_refresh_done] {
+                                try {
+                                    auto result =
+                                        master_client_.PublishGatherEndpoint(
+                                            GetSegmentEndpoint(), endpoint,
+                                            /*remove=*/true);
+                                    if (result)
+                                        gather_endpoint_published_.store(false);
+                                    else
+                                        LOG(WARNING)
+                                            << "Failed to unpublish gather "
+                                               "endpoint: "
+                                            << result.error();
+                                } catch (const std::exception& e) {
+                                    LOG(WARNING)
+                                        << "Failed to unpublish gather "
+                                           "endpoint: "
+                                        << e.what();
+                                }
+                                gather_refresh_done.store(true);
+                            });
+                    } else if (data_plane_healthy &&
+                               !gather_endpoint_published_.load()) {
+                        // Startup publication may have failed; retry on the
+                        // heartbeat rather than leaving the owner unroutable.
+                        gather_refresh_done.store(false);
+                        gather_refresh_thread =
+                            std::thread([this, endpoint = std::move(endpoint),
+                                         &gather_refresh_done] {
+                                try {
+                                    auto result =
+                                        master_client_.PublishGatherEndpoint(
+                                            GetSegmentEndpoint(), endpoint);
+                                    if (result)
+                                        gather_endpoint_published_.store(true);
+                                    else
+                                        LOG(WARNING)
+                                            << "Failed to publish gather "
+                                               "endpoint: "
+                                            << result.error();
+                                } catch (const std::exception& e) {
+                                    LOG(WARNING)
+                                        << "Failed to publish gather endpoint: "
+                                        << e.what();
+                                }
+                                gather_refresh_done.store(true);
+                            });
+                    } else if (data_plane_healthy) {
+                        gather_refresh_done.store(false);
+                        gather_refresh_thread =
+                            std::thread([this, endpoint = std::move(endpoint),
+                                         &gather_refresh_done] {
+                                try {
+                                    (void)master_client_.PublishGatherEndpoint(
+                                        GetSegmentEndpoint(), endpoint);
+                                } catch (const std::exception& e) {
+                                    LOG(WARNING)
+                                        << "Failed to refresh gather endpoint: "
+                                        << e.what();
+                                }
+                                gather_refresh_done.store(true);
+                            });
+                    }
                 }
             }
             // Reset ping failure count

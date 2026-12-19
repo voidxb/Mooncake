@@ -585,6 +585,22 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    const char* cq_quarantine_env =
+        std::getenv("MC_RDMA_CQ_QUARANTINE_MS");
+    if (cq_quarantine_env) {
+        uint64_t val = 0;
+        const char* end = cq_quarantine_env + strlen(cq_quarantine_env);
+        auto [ptr, ec] = std::from_chars(cq_quarantine_env, end, val);
+        if (ec == std::errc() && ptr == end && val >= 100 &&
+            val <= 600000) {
+            config.rdma_cq_quarantine_ms = val;
+        } else {
+            LOG(WARNING) << "Ignore invalid MC_RDMA_CQ_QUARANTINE_MS="
+                         << cq_quarantine_env
+                         << " (expected integer milliseconds in [100,600000])";
+        }
+    }
+
     const char* log_dir_path = std::getenv("MC_LOG_DIR");
     if (log_dir_path) {
         // Skip initialization when the caller (host program) has already
@@ -1067,6 +1083,8 @@ void dumpGlobalConfig() {
     LOG(INFO) << "te_metadata_refresh_interval_seconds = "
               << config.te_metadata_refresh_interval_seconds;
     LOG(INFO) << "rdma_rail_pause_seconds = " << config.rdma_rail_pause_seconds;
+    LOG(INFO) << "rdma_cq_quarantine_ms = "
+              << config.rdma_cq_quarantine_ms;
     LOG(INFO) << "rdma_worker_idle_spin_us = "
               << config.rdma_worker_idle_spin_us;
     {

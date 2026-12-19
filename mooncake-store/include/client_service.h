@@ -945,6 +945,12 @@ class Client {
 
     bool is_ping_healthy() const { return last_ping_success_.load(); }
 
+    // Readiness for the owner-push data plane. A quarantined single HCA makes
+    // the control-plane ping still succeed while gather WRITEs can no longer
+    // make progress, so health/readiness must check this separately.
+    // Synchronized with Mount/Unmount via gather_service_mutex_.
+    bool is_data_plane_healthy() const;
+
     /**
      * @brief Get current frequency admission count for a key.
      * @return estimated count, or 0 if admission sketch is disabled.
@@ -1218,6 +1224,10 @@ class Client {
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::unique_ptr<store::GatherReadService> gather_service_;
+    // Protects the gather_service_ pointer against concurrent heartbeat/health
+    // queries while Mount/Unmount creates or retires the service.
+    mutable std::mutex gather_service_mutex_;
+    std::atomic<bool> gather_endpoint_published_{false};
     // Protects only gather_endpoint_; never held across an RPC.
     std::mutex gather_endpoint_mutex_;
     std::string gather_endpoint_;

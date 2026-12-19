@@ -40,7 +40,10 @@ enum HealthCheckStatus : int {
     HC_HEALTHY = 0,          // Fully connected, all links up
     HC_NOT_INITIALIZED = 1,  // Not initialized or already closed
     HC_MASTER_UNREACHABLE =
-        2  // Master (or RealClient for DummyClient) unreachable
+        2,  // Master (or RealClient for DummyClient) unreachable
+    HC_DATA_PLANE_UNAVAILABLE =
+        3  // Control plane is alive, but the owner-push data plane has no
+           // healthy HCA after permanent quarantine
 };
 
 template <typename ResultValue, typename ErrorFactory>

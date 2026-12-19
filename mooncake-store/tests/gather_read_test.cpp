@@ -20,16 +20,20 @@
 namespace {
 std::atomic<size_t> test_writes{0}, fail_submission{0}, fail_completion{0};
 std::atomic<mooncake::BatchID> failed_batch{mooncake::INVALID_BATCH_ID};
+std::atomic<bool> unknown_completion{false};
 struct ScopedWriteFailure {
-    ScopedWriteFailure(size_t submission, size_t completion = 0) {
+    ScopedWriteFailure(size_t submission, size_t completion = 0,
+                       bool unknown = false) {
         test_writes = 0;
         failed_batch = mooncake::INVALID_BATCH_ID;
         fail_submission = submission;
         fail_completion = completion;
+        unknown_completion = unknown;
     }
     ~ScopedWriteFailure() {
         fail_submission = 0;
         fail_completion = 0;
+        unknown_completion = false;
         failed_batch = mooncake::INVALID_BATCH_ID;
     }
 };
@@ -69,8 +73,11 @@ extern "C" mooncake::Status wrapped_gather_status(
     auto status = real_gather_status(engine, batch, index, progress);
     // Report a drained data failure only after real DMA has completed.
     if (status.ok() && batch == failed_batch &&
-        progress.s == mooncake::TransferStatusEnum::COMPLETED)
-        progress.s = mooncake::TransferStatusEnum::FAILED;
+        progress.s == mooncake::TransferStatusEnum::COMPLETED) {
+        progress.s = unknown_completion.load()
+                         ? mooncake::TransferStatusEnum::OUTCOME_UNKNOWN
+                         : mooncake::TransferStatusEnum::FAILED;
+    }
     return status;
 }
 #endif
@@ -356,6 +363,40 @@ TEST_F(GatherReadRdmaTest, FailedEarlierSlotKeepsLaterSuccessfulChunk) {
     EXPECT_EQ(memcmp(static_cast<char*>(destination.get()) + 32 + 4096,
                      static_cast<char*>(source.get()) + 4096, 4096),
               0);
+}
+TEST_F(GatherReadRdmaTest, UnknownQuarantinesSourceAndRetainsLifetime) {
+    ScopedWriteFailure fault(0, 1, /*unknown=*/true);
+    auto lifetime = std::make_shared<int>(1);
+    std::weak_ptr<int> weak = lifetime;
+
+    GatherReadResult result;
+    {
+        auto operation = client->submitGatherRead(
+            addresses({{0, 64}}), static_cast<char*>(destination.get()) + 32,
+            size - 64, lifetime);
+        result = operation.wait();
+    }
+    lifetime.reset();
+
+    ASSERT_EQ(result.completion, GatherReadCompletion::Unknown) << result.error;
+    EXPECT_FALSE(result.drained());
+    EXPECT_FALSE(weak.expired());
+    EXPECT_TRUE(client->retired());
+    EXPECT_TRUE(service->healthy());
+
+    // Removing a quarantined source must retain it. A fresh client therefore
+    // observes the range quarantine before any new write can be submitted.
+    service->removeSource(source.get());
+    GatherReadClient fresh(reader,
+                           "127.0.0.1:" + std::to_string(service->port()));
+    auto rejected =
+        fresh
+            .submitGatherRead(addresses({{0, 64}}),
+                              static_cast<char*>(destination.get()) + 32,
+                              size - 64, std::make_shared<int>(1))
+            .wait();
+    EXPECT_EQ(rejected.completion, GatherReadCompletion::Rejected);
+    EXPECT_NE(rejected.error.find("quarantined"), std::string::npos);
 }
 #endif
 

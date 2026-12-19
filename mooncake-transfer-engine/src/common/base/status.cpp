@@ -61,6 +61,8 @@ std::string_view Status::CodeToString(Status::Code code) {
             return "BatchBusy";
         case Code::kBatchCleanupDeferred:
             return "BatchCleanupDeferred";
+        case Code::kBatchOutcomeUnknown:
+            return "BatchOutcomeUnknown";
         case Code::kDeviceNotFound:
             return "DeviceNotFound";
         case Code::kAddressOverlapped:
@@ -79,6 +81,8 @@ std::string_view Status::CodeToString(Status::Code code) {
             return "Endpoint";
         case Code::kContext:
             return "Context";
+        case Code::kContextQuarantined:
+            return "ContextQuarantined";
         case Code::kNuma:
             return "Numa";
         case Code::kClock:

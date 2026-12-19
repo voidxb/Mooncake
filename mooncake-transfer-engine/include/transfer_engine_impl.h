@@ -271,7 +271,8 @@ class TransferEngineImpl {
             bool is_terminal = (status.s == TransferStatusEnum::COMPLETED ||
                                 status.s == TransferStatusEnum::FAILED ||
                                 status.s == TransferStatusEnum::CANCELED ||
-                                status.s == TransferStatusEnum::TIMEOUT);
+                                status.s == TransferStatusEnum::TIMEOUT ||
+                                status.s == TransferStatusEnum::OUTCOME_UNKNOWN);
             if (!is_terminal) {
                 goto metrics_done;
             }

@@ -109,6 +109,13 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
 
     bool active() const { return active_.load(std::memory_order_acquire); }
 
+    void setCqIndex(int cq_index) {
+        cq_index_.store(cq_index, std::memory_order_relaxed);
+    }
+    int cqIndex() const {
+        return cq_index_.load(std::memory_order_relaxed);
+    }
+
     void set_active(bool flag) {
         RWSpinlock::WriteGuard guard(lock_);
         if (!flag)
@@ -319,6 +326,7 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     std::atomic<bool> active_;
     ibv_cq *cq_;
     std::atomic<int> *cq_outstanding_;
+    std::atomic<int> cq_index_{-1};
     std::atomic<uint64_t> inactive_time_;
     bool finish_destroy_timeout_logged_ = false;
     int finish_destroy_retries_ = 0;

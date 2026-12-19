@@ -1071,8 +1071,10 @@ int TransferEnginePy::transferSync(const char* target_hostname,
                 engine_->freeBatchID(batch_id);
                 release_scheduled = true;
                 completed = true;
-            } else if (status.s == TransferStatusEnum::TIMEOUT) {
-                LOG(INFO) << "Sync data transfer timeout";
+            } else if (status.s == TransferStatusEnum::TIMEOUT ||
+                       status.s == TransferStatusEnum::OUTCOME_UNKNOWN) {
+                LOG(ERROR) << "Sync data transfer ended with status "
+                           << static_cast<int>(status.s);
                 engine_->freeBatchID(batch_id);
                 release_scheduled = true;
                 completed = true;
@@ -1233,8 +1235,10 @@ int TransferEnginePy::batchTransferSync(
                            << " bytes) on retry " << retry << "/" << max_retry;
                 engine_->freeBatchID(batch_id);
                 completed = true;
-            } else if (status.s == TransferStatusEnum::TIMEOUT) {
-                LOG(INFO) << "Sync data transfer timeout";
+            } else if (status.s == TransferStatusEnum::TIMEOUT ||
+                       status.s == TransferStatusEnum::OUTCOME_UNKNOWN) {
+                LOG(ERROR) << "Sync batch transfer ended with status "
+                           << static_cast<int>(status.s);
                 engine_->freeBatchID(batch_id);
                 release_scheduled = true;
                 completed = true;
@@ -1658,9 +1662,12 @@ void CUDART_CB transfer_on_cuda_callback(void* data) {
             LOG(ERROR) << "[Mooncake Cuda] Transfer failed | BatchID: "
                        << ctx->batch_id << " | Bytes: " << ctx->total_bytes;
             goto error_exit;
-        } else if (t_status.s == Transport::TransferStatusEnum::TIMEOUT) {
-            LOG(ERROR) << "[Mooncake Cuda] Transfer timeout | BatchID: "
-                       << ctx->batch_id;
+        } else if (t_status.s == Transport::TransferStatusEnum::TIMEOUT ||
+                   t_status.s ==
+                       Transport::TransferStatusEnum::OUTCOME_UNKNOWN) {
+            LOG(ERROR) << "[Mooncake Cuda] Transfer ended with status "
+                       << static_cast<int>(t_status.s)
+                       << " | BatchID: " << ctx->batch_id;
             goto error_exit;
         }
     }
@@ -2026,7 +2033,8 @@ NB_MODULE(engine, m) {
         .value("CANCELED", TransferStatusEnum::CANCELED)
         .value("COMPLETED", TransferStatusEnum::COMPLETED)
         .value("TIMEOUT", TransferStatusEnum::TIMEOUT)
-        .value("FAILED", TransferStatusEnum::FAILED);
+        .value("FAILED", TransferStatusEnum::FAILED)
+        .value("OUTCOME_UNKNOWN", TransferStatusEnum::OUTCOME_UNKNOWN);
 
     py::enum_<ScatterTransferCompletionStatus> scatter_status(
         m, "ScatterTransferCompletionStatus");

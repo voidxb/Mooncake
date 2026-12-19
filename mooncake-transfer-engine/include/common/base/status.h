@@ -41,6 +41,10 @@ class Status final {
         kAddressOverlapped = 7,
         kNotSupportedTransport = 8,
         kCompletionNotificationUnsupported = 9,
+        // The transfer may have reached hardware, but its completion can no
+        // longer be observed. Callers must not retry, free the buffers, or
+        // tear down the transport resources that own the request.
+        kBatchOutcomeUnknown = 10,
         kDns = 101,
         kSocket = 102,
         kMalformedJson = 103,
@@ -48,6 +52,7 @@ class Status final {
         kMetadata = 200,
         kEndpoint = 201,
         kContext = 202,
+        kContextQuarantined = 203,
         kNuma = 300,
         kClock = 301,
         kMemory = 302,
@@ -108,6 +113,13 @@ class Status final {
         return Code::kBatchCleanupDeferred == code_;
     }
 
+    // Returns true iff the batch has an outcome that cannot be determined.
+    // Unlike an ordinary failure this is terminal for the caller but the
+    // transport resources and buffers must remain alive.
+    [[nodiscard]] bool IsBatchOutcomeUnknown() const {
+        return Code::kBatchOutcomeUnknown == code_;
+    }
+
     // Returns true iff the status indicates an DeviceNotFound error.
     [[nodiscard]] bool IsDeviceNotFound() const {
         return Code::kDeviceNotFound == code_;
@@ -142,6 +154,10 @@ class Status final {
 
     // Returns true iff the status indicates a Context error.
     [[nodiscard]] bool IsContext() const { return Code::kContext == code_; }
+
+    [[nodiscard]] bool IsContextQuarantined() const {
+        return Code::kContextQuarantined == code_;
+    }
 
     // Returns true iff the status indicates a Numa error.
     [[nodiscard]] bool IsNuma() const { return Code::kNuma == code_; }
@@ -216,6 +232,9 @@ class Status final {
     static Status Context(std::string_view msg) {
         return Status(Code::kContext, msg);
     }
+    static Status ContextQuarantined(std::string_view msg) {
+        return Status(Code::kContextQuarantined, msg);
+    }
     static Status Numa(std::string_view msg) {
         return Status(Code::kNuma, msg);
     }
@@ -233,6 +252,9 @@ class Status final {
     }
     static Status CompletionNotificationUnsupported(std::string_view msg) {
         return Status(Code::kCompletionNotificationUnsupported, msg);
+    }
+    static Status BatchOutcomeUnknown(std::string_view msg) {
+        return Status(Code::kBatchOutcomeUnknown, msg);
     }
 
     // Return a human-readable name of the 'code'.

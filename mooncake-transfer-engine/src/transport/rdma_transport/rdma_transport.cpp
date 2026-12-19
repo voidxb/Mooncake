@@ -57,6 +57,20 @@ namespace mooncake {
 
 namespace {
 
+// A quarantined context may still have a thread blocked inside ibv_poll_cq.
+// Never run its destructor or issue verbs teardown calls. Ownership is moved
+// here before RdmaTransport clears context_list_ and intentionally survives
+// until process exit.
+std::mutex &quarantine_registry_mutex() {
+    static auto *mutex = new std::mutex();
+    return *mutex;
+}
+
+std::vector<std::shared_ptr<RdmaContext>> &quarantine_registry() {
+    static auto *retained = new std::vector<std::shared_ptr<RdmaContext>>();
+    return *retained;
+}
+
 // Mirrors the ownership test the submit path already uses (see the
 // buffer.protocol checks below): descs published by this transport, plus
 // legacy descs with no protocol field. Without this, RDMA's removal can
@@ -333,6 +347,8 @@ void RdmaTransport::recordClassicCongestionControlMode(
 #endif
 
 RdmaTransport::~RdmaTransport() {
+    for (const auto &context : context_list_)
+        if (context) context->markEngineShuttingDown();
     notify_running_.store(false, std::memory_order_release);
     if (notify_worker_.joinable()) notify_worker_.join();
 #ifdef CONFIG_USE_BATCH_DESC_SET
@@ -341,10 +357,39 @@ RdmaTransport::~RdmaTransport() {
 #endif
     metadata_->removeSegmentDesc(local_server_name_);
     batch_desc_set_.clear();
-    for (auto &[_, anchor] : kfd_pin_anchors_) deregKfdPinAnchor(anchor.mr);
-    kfd_pin_anchors_.clear();
-    kfd_pin_anchor_of_buffer_.clear();
+    const bool has_quarantined_context =
+        std::any_of(context_list_.begin(), context_list_.end(),
+                    [](const auto &context) {
+                        return context && context->quarantined();
+                    });
+    if (has_quarantined_context) {
+        // A quarantined HCA may still own an MR over a KFD-pinned buffer.
+        // Do not drop the external pin: doing so could invalidate memory the
+        // provider might still access. The transport is terminating anyway.
+        if (!kfd_pin_anchors_.empty()) {
+            LOG(WARNING) << "Retaining " << kfd_pin_anchors_.size()
+                         << " KFD pin anchor(s) because an RDMA HCA is "
+                            "quarantined";
+        }
+    } else {
+        for (auto &[_, anchor] : kfd_pin_anchors_)
+            deregKfdPinAnchor(anchor.mr);
+        kfd_pin_anchors_.clear();
+        kfd_pin_anchor_of_buffer_.clear();
+    }
+    for (auto &context : context_list_) {
+        if (!context || !context->quarantined()) continue;
+        std::lock_guard<std::mutex> lock(quarantine_registry_mutex());
+        quarantine_registry().push_back(std::move(context));
+    }
     context_list_.clear();
+}
+
+bool RdmaTransport::hasUsableDevice() const {
+    for (const auto &context : context_list_) {
+        if (context && context->available()) return true;
+    }
+    return false;
 }
 
 int RdmaTransport::install(std::string &local_server_name,
@@ -412,8 +457,10 @@ int RdmaTransport::install(std::string &local_server_name,
 void RdmaTransport::notifyWorkerThread() {
     while (notify_running_.load(std::memory_order_acquire)) {
         int completed = 0;
-        for (const auto &context : context_list_)
+        for (const auto &context : context_list_) {
+            if (!context || context->quarantined()) continue;
             completed += std::max(0, context->pollNotificationCq());
+        }
         if (!completed)
             std::this_thread::sleep_for(std::chrono::microseconds(10));
     }
@@ -2063,7 +2110,7 @@ Status RdmaTransport::submitTransferTask(
             std::set<int> inactive_device_ids;
             if (request_buffer_id >= 0 && request_device_id >= 0) {
                 auto &request_context = context_list_[request_device_id];
-                if (request_context && request_context->active()) {
+                if (request_context && request_context->available()) {
                     found_device = true;
                     buffer_id = request_buffer_id;
                     device_id = request_device_id;
@@ -2097,7 +2144,7 @@ Status RdmaTransport::submitTransferTask(
                        static_cast<size_t>(device_id) < context_list_.size());
                 auto &context = context_list_[device_id];
                 assert(context.get());
-                if (!context->active()) {
+                if (!context->available()) {
                     inactive_device_ids.insert(device_id);
                     continue;
                 }
@@ -2141,7 +2188,7 @@ Status RdmaTransport::submitTransferTask(
                     " (" + reason + ")");
             } else {
                 auto &context = context_list_[device_id];
-                if (!context->active()) {
+                if (!context->available()) {
                     fail_task_and_cleanup(task, slice, current_task_index);
                     LOG(ERROR) << "Device " << device_id << " is not active";
                     return Status::InvalidArgument("Device " +
@@ -2188,7 +2235,9 @@ Status RdmaTransport::getTransferStatus(BatchID batch_id,
         // afterwards so a terminal status cannot carry a stale byte count.
         status[task_id].transferred_bytes =
             __atomic_load_n(&task.transferred_bytes, __ATOMIC_RELAXED);
-        if (success_slice_count + failed_slice_count == task.slice_count) {
+        if (__atomic_load_n(&task.outcome_unknown, __ATOMIC_ACQUIRE)) {
+            status[task_id].s = TransferStatusEnum::OUTCOME_UNKNOWN;
+        } else if (success_slice_count + failed_slice_count == task.slice_count) {
             if (failed_slice_count)
                 status[task_id].s = TransferStatusEnum::FAILED;
             else
@@ -2218,7 +2267,12 @@ Status RdmaTransport::getTransferStatus(BatchID batch_id, size_t task_id,
     // Pair with Slice::markSuccess(): observe completion before reading bytes.
     status.transferred_bytes =
         __atomic_load_n(&task.transferred_bytes, __ATOMIC_RELAXED);
-    if (success_slice_count + failed_slice_count == task.slice_count) {
+    if (__atomic_load_n(&task.outcome_unknown, __ATOMIC_ACQUIRE)) {
+        // Outcome-unknown is terminal for the caller but deliberately does
+        // not set is_finished; freeBatchID() must keep the BatchDesc and its
+        // user buffers quarantined.
+        status.s = TransferStatusEnum::OUTCOME_UNKNOWN;
+    } else if (success_slice_count + failed_slice_count == task.slice_count) {
         if (failed_slice_count)
             status.s = TransferStatusEnum::FAILED;
         else

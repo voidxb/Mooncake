@@ -1456,7 +1456,8 @@ SubBatchProgress TransferEngine::TESubBatchAdapter::poll() {
             status.s == TransferStatusEnum::COMPLETED,
             {},
             status.s == TransferStatusEnum::FAILED ||
-                status.s == TransferStatusEnum::TIMEOUT};
+                status.s == TransferStatusEnum::TIMEOUT ||
+                status.s == TransferStatusEnum::OUTCOME_UNKNOWN};
 }
 
 BatchSubmitExecutor::Result TransferEngine::TESubBatchAdapter::release() {
@@ -1748,7 +1749,14 @@ class TransferEngine::ScatterTransferOperation::Impl {
     }
 
     void remember(const Status& status) {
-        if (aggregate_status_.ok() && !status.ok()) aggregate_status_ = status;
+        // OUTCOME_UNKNOWN must dominate ordinary failures: releasing the
+        // destination after a socket timeout is unsafe if another fragment may
+        // still have DMA in flight on a quarantined HCA.
+        if (status.IsBatchOutcomeUnknown()) {
+            aggregate_status_ = status;
+        } else if (aggregate_status_.ok() && !status.ok()) {
+            aggregate_status_ = status;
+        }
     }
 
     Status closeSegments(Status status) {
@@ -1827,6 +1835,8 @@ class TransferEngine::ScatterTransferOperation::Impl {
         auto& batch = Transport::toBatchDesc(batch_id_);
         for (auto& task : batch.task_list) {
             if (__atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE)) continue;
+            if (__atomic_load_n(&task.outcome_unknown, __ATOMIC_ACQUIRE))
+                return false;
             const auto slice_count =
                 __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
             const auto success_count =
@@ -2143,6 +2153,9 @@ class TransferEngine::ScatterTransferOperation::Impl {
                     if (finishDrainedLegacyFailure(fragment_status)) return;
                     continue;
                 }
+            } else if (status.s == TransferStatusEnum::OUTCOME_UNKNOWN) {
+                fragment_status = Status::BatchOutcomeUnknown(
+                    "scatter transfer fragment outcome is unknown");
             } else {
                 fragment_status =
                     Status::Socket("scatter transfer fragment failed");

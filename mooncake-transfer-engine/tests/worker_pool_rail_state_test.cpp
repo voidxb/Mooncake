@@ -25,6 +25,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -32,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <glog/logging.h>
 
@@ -218,6 +221,59 @@ class WorkerPoolTestPeer {
         pool.processContextEventForTest(event);
     }
 
+    static bool contextQuarantined(const WorkerPool &pool) {
+        return pool.context_.quarantined();
+    }
+
+    static RdmaHcaQuarantineReason quarantineReason(const WorkerPool &pool) {
+        return pool.context_.quarantineReason();
+    }
+
+    static void quarantineContext(WorkerPool &pool, const std::string &reason,
+                                  RdmaHcaQuarantineReason reason_code) {
+        pool.quarantineContext(reason, reason_code);
+    }
+
+    static void addPostedSlice(WorkerPool &pool, Transport::Slice *slice) {
+        auto &shard = pool.posted_slices_[pool.postedShardIndex(slice)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        shard.slices.insert(slice);
+    }
+
+    static size_t postedSliceCount(WorkerPool &pool) {
+        size_t count = 0;
+        for (auto &shard : pool.posted_slices_) {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            count += shard.slices.size();
+        }
+        return count;
+    }
+
+    static bool tryTrackPostedSlices(
+        WorkerPool &pool, const std::vector<Transport::Slice *> &slices) {
+        return pool.tryTrackPostedSlices(slices, 0, slices.size());
+    }
+
+    static void enqueueWorkerSlice(WorkerPool &pool, int worker,
+                                   const std::string &path,
+                                   Transport::Slice *slice) {
+        std::lock_guard<std::mutex> lock(pool.worker_slice_queue_lock_[worker]);
+        pool.worker_slice_queue_[worker][path].push_back(slice);
+    }
+
+    static bool hasWorkerSlice(WorkerPool &pool, Transport::Slice *slice) {
+        for (int worker = 0; worker < pool.worker_count_; ++worker) {
+            std::lock_guard<std::mutex> lock(
+                pool.worker_slice_queue_lock_[worker]);
+            for (const auto &entry : pool.worker_slice_queue_[worker]) {
+                if (std::find(entry.second.begin(), entry.second.end(),
+                              slice) != entry.second.end())
+                    return true;
+            }
+        }
+        return false;
+    }
+
     static uint64_t recoveryActivateAfter(WorkerPool &pool) {
         return pool.recovery_activate_after_ns_.load(std::memory_order_relaxed);
     }
@@ -269,8 +325,11 @@ class WorkerPoolRailStateTest : public ::testing::Test {
         port_state_probe = {};
 #endif
         worker_pool_.reset();
-        context_.reset();
+        // Some tests register a non-owning context alias in transport_'s
+        // context_list_. Tear the transport down while the context is still
+        // alive so its shutdown hook does not touch a destroyed context.
         transport_.reset();
+        context_.reset();
         FLAGS_minloglevel = previous_min_log_level_;
     }
 
@@ -289,6 +348,151 @@ class WorkerPoolRailStateTest : public ::testing::Test {
     std::unique_ptr<RdmaContext> context_;
     std::unique_ptr<WorkerPool> worker_pool_;
 };
+
+class WorkerPoolQuarantineTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        previous_min_log_level_ = FLAGS_minloglevel;
+        FLAGS_minloglevel = google::GLOG_FATAL;
+        static std::atomic<uint64_t> next_device{0};
+        device_name_ =
+            "quarantine-test-" + std::to_string(next_device.fetch_add(1));
+
+        metadata_ = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+        transport_ = std::make_unique<RdmaTransport>();
+        RdmaTransportTestPeer::bindMetadata(*transport_, metadata_,
+                                            "quarantine-test");
+        context_ = std::make_unique<RdmaContext>(*transport_, device_name_);
+        context_->construct();
+        worker_pool_ = std::make_unique<WorkerPool>(*context_);
+        WorkerPoolTestPeer::stopWorkers(*worker_pool_);
+    }
+
+    void TearDown() override {
+        worker_pool_.reset();
+        context_.reset();
+        transport_.reset();
+        metadata_.reset();
+        FLAGS_minloglevel = previous_min_log_level_;
+    }
+
+    std::string device_name_;
+    int previous_min_log_level_ = 0;
+    std::shared_ptr<TransferMetadata> metadata_;
+    std::unique_ptr<RdmaTransport> transport_;
+    std::unique_ptr<RdmaContext> context_;
+    std::unique_ptr<WorkerPool> worker_pool_;
+};
+
+TEST_F(WorkerPoolQuarantineTest, FatalEventQuarantinesContextPermanently) {
+    WorkerPoolTestPeer::contextEvent(*worker_pool_, IBV_EVENT_DEVICE_FATAL);
+
+    EXPECT_TRUE(WorkerPoolTestPeer::contextQuarantined(*worker_pool_));
+    EXPECT_EQ(WorkerPoolTestPeer::quarantineReason(*worker_pool_),
+              RdmaHcaQuarantineReason::kDeviceFatal);
+    EXPECT_FALSE(context_->available());
+    EXPECT_FALSE(context_->active());
+
+    // Neither breaker recovery nor a duplicate event may resurrect the HCA.
+    context_->set_active(true);
+    EXPECT_FALSE(context_->active());
+    WorkerPoolTestPeer::contextEvent(*worker_pool_, IBV_EVENT_CQ_ERR);
+    EXPECT_EQ(WorkerPoolTestPeer::quarantineReason(*worker_pool_),
+              RdmaHcaQuarantineReason::kDeviceFatal);
+
+    // A new context for the same device must also refuse to reopen it in this
+    // process.
+    RdmaContext reopened(*transport_, device_name_);
+    EXPECT_NE(reopened.construct(), 0);
+    EXPECT_FALSE(reopened.active());
+}
+
+TEST_F(WorkerPoolQuarantineTest, QuarantineMarksPostedSlicesOutcomeUnknown) {
+    Transport::TransferTask task;
+    task.batch_id = 0;
+    task.slice_count = 1;
+    Transport::Slice slice;
+    slice.task = &task;
+    slice.rdma.cq_index = 0;
+    WorkerPoolTestPeer::addPostedSlice(*worker_pool_, &slice);
+    ASSERT_EQ(WorkerPoolTestPeer::postedSliceCount(*worker_pool_), 1u);
+
+    WorkerPoolTestPeer::quarantineContext(*worker_pool_, "test CQ failure",
+                                          RdmaHcaQuarantineReason::kCqError);
+
+    EXPECT_EQ(WorkerPoolTestPeer::postedSliceCount(*worker_pool_), 0u);
+    EXPECT_EQ(slice.status, Transport::Slice::OUTCOME_UNKNOWN);
+    EXPECT_TRUE(task.outcome_unknown);
+    EXPECT_EQ(static_cast<uint64_t>(task.unknown_slice_count), 1u);
+
+    // A completion racing with quarantine must not overwrite the terminal
+    // outcome or increment the success counter.
+    slice.markSuccess();
+    EXPECT_EQ(slice.status, Transport::Slice::OUTCOME_UNKNOWN);
+    EXPECT_EQ(static_cast<uint64_t>(task.success_slice_count), 0u);
+
+    std::vector<Transport::Slice *> candidate{&slice};
+    EXPECT_FALSE(
+        WorkerPoolTestPeer::tryTrackPostedSlices(*worker_pool_, candidate));
+}
+
+TEST_F(WorkerPoolQuarantineTest, UnpostedSliceHandsOffToHealthyContext) {
+    static std::atomic<uint64_t> next_device{0};
+    const std::string prefix =
+        "quarantine-handoff-" + std::to_string(next_device.fetch_add(1)) + "-";
+    auto bad = std::make_shared<RdmaContext>(*transport_, prefix + "bad");
+    auto healthy =
+        std::make_shared<RdmaContext>(*transport_, prefix + "healthy");
+    bad->construct();
+    healthy->construct();
+    // The synthetic device cannot actually open, so construct() leaves the
+    // context inactive. Mark the handoff target available to exercise the
+    // alternate-HCA path without requiring RDMA hardware.
+    healthy->set_active(true);
+    ASSERT_TRUE(healthy->available());
+    RdmaContextTestPeer::setTransferWorkerCount(*bad, 1);
+    RdmaContextTestPeer::setTransferWorkerCount(*healthy, 1);
+    auto bad_pool = std::make_shared<WorkerPool>(*bad);
+    auto healthy_pool = std::make_shared<WorkerPool>(*healthy);
+    WorkerPoolTestPeer::stopWorkers(*bad_pool);
+    WorkerPoolTestPeer::stopWorkers(*healthy_pool);
+    RdmaContextTestPeer::bindWorkerPool(*bad, bad_pool);
+    RdmaContextTestPeer::bindWorkerPool(*healthy, healthy_pool);
+    RdmaTransportTestPeer::addContext(*transport_, bad);
+    RdmaTransportTestPeer::addContext(*transport_, healthy);
+
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    TransferMetadata::BufferDesc buffer;
+    buffer.addr = 0x10000;
+    buffer.length = 4096;
+    buffer.lkey = {11, 22};
+    desc->buffers.push_back(buffer);
+    ASSERT_EQ(
+        metadata_->addLocalSegment(LOCAL_SEGMENT_ID, "local", std::move(desc)),
+        0);
+
+    Transport::TransferTask task;
+    Transport::Slice slice;
+    slice.task = &task;
+    slice.source_addr = reinterpret_cast<void *>(0x10000);
+    slice.length = 64;
+    slice.status = Transport::Slice::PENDING;
+    slice.peer_nic_path = "peer";
+    slice.rdma.cq_index = 0;
+    slice.rdma.retry_cnt = 0;
+    slice.rdma.max_retry_cnt = 1;
+    WorkerPoolTestPeer::enqueueWorkerSlice(*bad_pool, 0, "peer", &slice);
+    ASSERT_FALSE(WorkerPoolTestPeer::hasWorkerSlice(*healthy_pool, &slice));
+
+    WorkerPoolTestPeer::quarantineContext(*bad_pool, "test handoff",
+                                          RdmaHcaQuarantineReason::kCqError);
+
+    EXPECT_EQ(slice.status, Transport::Slice::PENDING);
+    EXPECT_EQ(slice.terminal_state, 0);
+    EXPECT_FALSE(task.outcome_unknown);
+    EXPECT_EQ(slice.rdma.source_lkey, 22u);
+    EXPECT_TRUE(WorkerPoolTestPeer::hasWorkerSlice(*healthy_pool, &slice));
+}
 
 TEST_F(WorkerPoolRailStateTest, ZeroKeyIsNotAnAlternativePeerRail) {
     auto desc = std::make_shared<TransferMetadata::SegmentDesc>();

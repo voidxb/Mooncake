@@ -15,9 +15,11 @@
 #ifndef WORKER_H
 #define WORKER_H
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -103,8 +105,11 @@ class WorkerPool {
     // Add slices to queue, called by Transport
     int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
 
-    void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
-                           size_t first, size_t count);
+    // Atomically check quarantine and register one ibv_post_send chain.
+    // Returns false when the context was already quarantined; in that case no
+    // slice is registered and the caller may still hand them to another HCA.
+    bool tryTrackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
+                              size_t first, size_t count);
     void untrackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
                              size_t first, size_t count);
 
@@ -193,6 +198,20 @@ class WorkerPool {
     void handleLocalFailure(const std::string &peer_nic_path,
                             RdmaEndPoint *endpoint = nullptr);
 
+    // Permanently retire the whole local HCA after a CQ/device fault. Already
+    // posted slices become OUTCOME_UNKNOWN; queued, never-posted slices may be
+    // handed off to another healthy local HCA.
+    bool quarantineContext(const std::string &reason,
+                           RdmaHcaQuarantineReason reason_code);
+    void handoffOrFailUnposted(SliceList &slices, const char *reason);
+    // Atomically detach every never-posted slice from the per-worker queues.
+    // Caller must re-dispatch or fail them outside the queue locks.
+    SliceList drainUnpostedQueues();
+
+    bool hasAvailablePeerRailAlternative(SegmentID target_id,
+                                         uint64_t dest_addr, size_t length,
+                                         const std::string &failed_peer_path);
+
     bool tryHandoffToAnotherLocalWorker(Transport::Slice *slice);
 
     // Only direct local completion errors charge the context breaker.
@@ -222,8 +241,40 @@ class WorkerPool {
     std::atomic<uint64_t> last_poll_interval_ns_{0};
     std::atomic<uint64_t> max_poll_interval_ns_{0};
 
-    std::mutex posted_slices_mutex_;
-    std::unordered_set<Transport::Slice *> posted_slices_;
+    // Posted slices are sharded by worker CQ so an ibv_post_send chain commits
+    // atomically under one lock without serializing every worker. Each slice is
+    // inserted on post and removed before its terminal transition, so a
+    // snapshot always names only WRs whose DMA outcome is still unobservable.
+    static constexpr size_t kPostedSliceShardCount = 16;
+    struct PostedSliceShard {
+        std::mutex mutex;
+        std::unordered_set<Transport::Slice *> slices;
+    };
+    std::array<PostedSliceShard, kPostedSliceShardCount> posted_slices_;
+
+    size_t postedShardIndex(const Transport::Slice *slice) const {
+        const int cq_index = slice->rdma.cq_index;
+        if (cq_index >= 0)
+            return static_cast<size_t>(cq_index) % kPostedSliceShardCount;
+        return (reinterpret_cast<uintptr_t>(slice) >> 4) % kPostedSliceShardCount;
+    }
+
+    // One monitor-only detector per transfer CQ. A single peer rail with no
+    // progress first pauses that remote rail; only multiple peers stuck on the
+    // same CQ (or direct poll-stall/error evidence) quarantines the HCA.
+    struct CqQuarantineState {
+        uint64_t outstanding_since_ns = 0;
+        uint64_t progress_seen = 0;
+        uint64_t last_progress_ns = 0;
+        bool unattributed_logged = false;
+    };
+    std::vector<CqQuarantineState> cq_quarantine_state_;
+
+    // Set only on quarantine. Together with the owning RdmaContext's
+    // shared_ptr<WorkerPool> this forms an intentional process-lifetime
+    // reference cycle, so neither the context nor its worker threads are
+    // destroyed while a provider call may still be blocked inside ibv_poll_cq.
+    std::shared_ptr<RdmaContext> quarantine_retention_;
 
     std::atomic<int> redispatch_counter_;
 
@@ -232,6 +283,10 @@ class WorkerPool {
 
     std::vector<std::unordered_map<std::string, SliceList>>
         collective_slice_queue_;
+    // Serializes quarantine draining of a worker's queues against that worker
+    // thread's own performPostSend. Uncontended on the normal path; only
+    // acquired once per performPostSend iteration.
+    std::vector<std::mutex> collective_slice_queue_lock_;
     std::vector<std::unordered_map<std::string, SliceList>> worker_slice_queue_;
     std::vector<std::mutex> worker_slice_queue_lock_;
 

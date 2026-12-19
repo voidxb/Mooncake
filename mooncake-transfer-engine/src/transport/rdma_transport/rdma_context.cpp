@@ -35,7 +35,9 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <unordered_set>
 
 #include "config.h"
 #include "cuda_alike.h"
@@ -264,13 +266,63 @@ RdmaContext::RdmaContext(RdmaTransport &engine, const std::string &device_name)
     std::call_once(g_once_flag, fork_init);
 }
 
+namespace {
+template <typename T>
+void RetainQuarantinedResource(std::shared_ptr<T> resource) {
+    if (!resource) return;
+    static auto *mutex = new std::mutex();
+    static auto *retained = new std::vector<std::shared_ptr<T>>();
+    std::lock_guard<std::mutex> lock(*mutex);
+    retained->push_back(std::move(resource));
+}
+
+std::mutex &ProcessQuarantineMutex() {
+    static auto *mutex = new std::mutex();
+    return *mutex;
+}
+
+std::unordered_set<std::string> &ProcessQuarantinedDevices() {
+    static auto *devices = new std::unordered_set<std::string>();
+    return *devices;
+}
+
+bool ProcessDeviceQuarantined(const std::string &device_name) {
+    std::lock_guard<std::mutex> lock(ProcessQuarantineMutex());
+    return ProcessQuarantinedDevices().count(device_name) != 0;
+}
+
+void MarkProcessDeviceQuarantined(const std::string &device_name) {
+    std::lock_guard<std::mutex> lock(ProcessQuarantineMutex());
+    ProcessQuarantinedDevices().insert(device_name);
+}
+}  // namespace
+
 RdmaContext::~RdmaContext() {
+    if (quarantined()) {
+        // Transport teardown moves quarantined contexts into a process-lifetime
+        // owner before releasing context_list_. This guard is a second line of
+        // defense: a retained provider call may still reference this context,
+        // its CQ, QPs and MRs. Leak the worker pool and endpoint store as well
+        // so member destruction never joins a poll thread stuck in a provider
+        // call or issues endpoint teardown verbs.
+        LOG(ERROR) << "Retaining quarantined RDMA context " << device_name_
+                   << " until process exit; skipping verbs teardown";
+        RetainQuarantinedResource(std::move(worker_pool_));
+        RetainQuarantinedResource(std::move(endpoint_store_));
+        return;
+    }
     if (context_) deconstruct();
 }
 
 int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
                            uint8_t port, int gid_index, size_t max_cqe,
                            int max_endpoints) {
+    if (ProcessDeviceQuarantined(device_name_)) {
+        active_.store(false, std::memory_order_release);
+        LOG(ERROR) << "Refusing to reopen RDMA HCA " << device_name_
+                   << ": already quarantined earlier in this process";
+        return ERR_CONTEXT;
+    }
     if (num_cq_list == 0 || num_comp_channels == 0) {
         LOG(ERROR) << "Invalid RDMA completion configuration for device "
                    << device_name_ << ": num_cq_list=" << num_cq_list
@@ -435,7 +487,7 @@ void RdmaContext::dispatchNotificationCompletion(
 }
 
 int RdmaContext::pollNotificationCq() {
-    if (!notify_cq_) return 0;
+    if (!notify_cq_ || quarantined()) return 0;
     ibv_wc completions[32];
     const int count = ibv_poll_cq(notify_cq_, 32, completions);
     if (count < 0) {
@@ -464,6 +516,11 @@ int RdmaContext::socketId() {
 }
 
 int RdmaContext::deconstruct() {
+    if (quarantined()) {
+        LOG(ERROR) << "Refusing to deconstruct quarantined RDMA context "
+                   << device_name_;
+        return 0;
+    }
     worker_pool_.reset();
 
     // Graceful teardown order: QPs -> MRs.
@@ -943,7 +1000,9 @@ bool RdmaContext::dataDirectPairedWith(const DmabufExport &exp) {
 int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access,
                                       const DmabufExport &exp) {
     // Placeholder context for a failed RNIC: no PD to register against.
-    if (!pd_) return 0;
+    // A quarantined HCA also accepts no new registrations; its topology entry
+    // is disabled, so returning success lets the healthy HCAs carry traffic.
+    if (!pd_ || quarantined()) return 0;
     MemoryRegionMeta mrMeta;
     int ret = registerMemoryRegionInternal(addr, length, access, exp, mrMeta);
     if (ret != 0) {
@@ -955,7 +1014,8 @@ int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access,
 }
 
 int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access) {
-    if (!pd_) return 0;  // placeholder context: skip the dma_buf export too
+    // Placeholder and quarantined contexts skip the dma_buf export too.
+    if (!pd_ || quarantined()) return 0;
     // Single-NIC convenience path: export, register, and close the fd here.
     // The shared-fd benefit only matters when a buffer is registered against
     // multiple NICs (see RdmaTransport::registerLocalMemoryInternal).
@@ -970,10 +1030,23 @@ int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access) {
 }
 
 int RdmaContext::unregisterMemoryRegion(void *addr) {
+    // Never call ibv_dereg_mr on a quarantined HCA: an uncompleted WR may
+    // still reference the MR. Returning an error makes callers treat the
+    // backing allocation as quarantined instead of freeing or reusing it.
     RWSpinlock::WriteGuard guard(memory_regions_lock_);
     auto iter = findMemoryRegionContaining(reinterpret_cast<uintptr_t>(addr));
     if (iter == memory_region_map_.end()) {
         return 0;
+    }
+    if (quarantined()) {
+        if (!iter->second.mr) {
+            // This NIC never held an MR for the range (for example it was
+            // already quarantined when a new buffer was registered), so there
+            // is no DMA resource to preserve.
+            memory_region_map_.erase(iter);
+            return 0;
+        }
+        return ERR_CONTEXT;
     }
     if (!iter->second.mr) {  // skipped on a non-paired Data Direct NIC
         memory_region_map_.erase(iter);
@@ -992,7 +1065,7 @@ int RdmaContext::unregisterMemoryRegion(void *addr) {
 }
 
 int RdmaContext::preTouchMemory(void *addr, size_t length) {
-    if (!pd_) return 0;  // placeholder context
+    if (!pd_ || quarantined()) return 0;  // placeholder/quarantined context
     DmabufExport exp;
     int ret = exportDmabuf(addr, length, exp);
     if (ret != 0) {
@@ -1015,7 +1088,7 @@ int RdmaContext::preTouchMemory(void *addr, size_t length) {
 
 uint32_t RdmaContext::rkey(void *addr) {
     // Placeholder context holds no MRs; its zero key is never selected.
-    if (!pd_) return 0;
+    if (!pd_ || quarantined()) return 0;
     RWSpinlock::ReadGuard guard(memory_regions_lock_);
     auto iter = findMemoryRegionContaining(reinterpret_cast<uintptr_t>(addr));
     if (iter != memory_region_map_.end())
@@ -1026,7 +1099,7 @@ uint32_t RdmaContext::rkey(void *addr) {
 }
 
 uint32_t RdmaContext::lkey(void *addr) {
-    if (!pd_) return 0;  // see rkey()
+    if (!pd_ || quarantined()) return 0;  // see rkey()
     RWSpinlock::ReadGuard guard(memory_regions_lock_);
     auto iter = findMemoryRegionContaining(reinterpret_cast<uintptr_t>(addr));
     if (iter != memory_region_map_.end())
@@ -1072,7 +1145,7 @@ std::shared_ptr<RdmaEndPoint> RdmaContext::endpoint(
         return nullptr;
     }
 
-    if (!active_.load(std::memory_order_acquire)) {
+    if (!available()) {
         LOG(ERROR) << "Context is not active: " << deviceName();
         return nullptr;
     }
@@ -1084,11 +1157,13 @@ std::shared_ptr<RdmaEndPoint> RdmaContext::endpoint(
 
     auto endpoint = endpoint_store_->getEndpoint(peer_nic_path);
     if (endpoint) {
+        endpoint->setCqIndex(cq_index);
         return endpoint;
     }
 
     endpoint =
         endpoint_store_->insertEndpoint(peer_nic_path, this, cq(cq_index));
+    if (endpoint) endpoint->setCqIndex(cq_index);
     endpoint_store_->reclaimEndpoint();
     return endpoint;
 }
@@ -1810,7 +1885,20 @@ int RdmaContext::joinNonblockingPollList(int event_fd, int data_fd) {
 }
 
 int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
-    int nr_poll = ibv_poll_cq(cq_list_[cq_index].native, num_entries, wc);
+    if (quarantined()) return 0;
+    auto &cq = cq_list_[cq_index];
+    cq.poll_enter_ns.store(static_cast<uint64_t>(getCurrentTimeInNano()),
+                           std::memory_order_release);
+    cq.in_poll.store(true, std::memory_order_release);
+    int nr_poll = ibv_poll_cq(cq.native, num_entries, wc);
+    if (nr_poll > 0) {
+        cq.completed.fetch_add(static_cast<uint64_t>(nr_poll),
+                               std::memory_order_acq_rel);
+        cq.last_progress_ns.store(
+            static_cast<uint64_t>(getCurrentTimeInNano()),
+            std::memory_order_release);
+    }
+    cq.in_poll.store(false, std::memory_order_release);
     if (nr_poll < 0) {
         LOG(ERROR) << "Failed to poll CQ " << cq_index << " of device "
                    << device_name_;
@@ -1819,20 +1907,54 @@ int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
     return nr_poll;
 }
 
+RdmaCqHealth RdmaContext::cqHealth(int cq_index) const {
+    RdmaCqHealth health;
+    if (cq_index < 0 || static_cast<size_t>(cq_index) >= cq_list_.size())
+        return health;
+    const auto &cq = cq_list_[static_cast<size_t>(cq_index)];
+    health.outstanding = cq.outstanding.load(std::memory_order_acquire);
+    health.completed = cq.completed.load(std::memory_order_acquire);
+    health.last_progress_ns =
+        cq.last_progress_ns.load(std::memory_order_acquire);
+    // Load in_poll before poll_enter_ns: reading an old enter timestamp after
+    // observing a fresh in_poll=true would make an active poll look stalled.
+    health.in_poll = cq.in_poll.load(std::memory_order_acquire);
+    health.poll_enter_ns = cq.poll_enter_ns.load(std::memory_order_acquire);
+    return health;
+}
+
+bool RdmaContext::markQuarantined(RdmaHcaQuarantineReason reason) {
+    bool expected = false;
+    if (!quarantined_.compare_exchange_strong(expected, true,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire))
+        return false;
+    MarkProcessDeviceQuarantined(device_name_);
+    quarantine_reason_.store(static_cast<uint8_t>(reason),
+                             std::memory_order_release);
+    quarantined_at_ns_.store(static_cast<uint64_t>(getCurrentTimeInNano()),
+                             std::memory_order_release);
+    active_.store(false, std::memory_order_release);
+    return true;
+}
+
 int RdmaContext::submitPostSend(
     const std::vector<Transport::Slice *> &slice_list) {
     return worker_pool_->submitPostSend(slice_list);
 }
 
-void RdmaContext::trackPostedSlices(
+bool RdmaContext::tryTrackPostedSlices(
     const std::vector<Transport::Slice *> &slice_list, size_t first,
     size_t count) {
-    worker_pool_->trackPostedSlices(slice_list, first, count);
+    if (worker_pool_)
+        return worker_pool_->tryTrackPostedSlices(slice_list, first, count);
+    return !quarantined();
 }
 
 void RdmaContext::untrackPostedSlices(
     const std::vector<Transport::Slice *> &slice_list, size_t first,
     size_t count) {
-    worker_pool_->untrackPostedSlices(slice_list, first, count);
+    if (worker_pool_)
+        worker_pool_->untrackPostedSlices(slice_list, first, count);
 }
 }  // namespace mooncake

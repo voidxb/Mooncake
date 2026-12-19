@@ -744,6 +744,7 @@ WorkerPool::WorkerPool(RdmaContext &context, int numa_socket_id)
       workers_running_(true),
       parked_worker_count_(0),
       redispatch_counter_(0),
+      collective_slice_queue_lock_(worker_count_),
       worker_slice_queue_(worker_count_),
       worker_slice_queue_lock_(worker_count_),
       submitted_slice_count_(0),
@@ -760,11 +761,115 @@ WorkerPool::WorkerPool(RdmaContext &context, int numa_socket_id)
     collective_slice_queue_.resize(worker_count_);
     pending_setups_.resize(worker_count_);
     pending_redispatch_.resize(worker_count_);
+    cq_quarantine_state_.resize(static_cast<size_t>(context_.cqCount()));
     for (int i = 0; i < worker_count_; ++i)
         worker_thread_.emplace_back(
             std::thread(std::bind(&WorkerPool::transferWorker, this, i)));
     worker_thread_.emplace_back(
         std::thread(std::bind(&WorkerPool::monitorWorker, this)));
+}
+
+void WorkerPool::handoffOrFailUnposted(SliceList &slices,
+                                       const char *reason) {
+    if (slices.empty()) return;
+    size_t dropped = 0;
+    for (auto *slice : slices) {
+        if (slice->status == Transport::Slice::POSTED) {
+            // A posted WR is never replayable, even when rediscovered while
+            // draining a queue after quarantine.
+            slice->markOutcomeUnknown();
+            processed_slice_count_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (__atomic_load_n(&slice->terminal_state, __ATOMIC_ACQUIRE) != 0) {
+            // Quarantine may have raced the pre-doorbell bookkeeping and
+            // already claimed this slice as outcome-unknown. Never replay an
+            // already-terminal slice; its resources stay quarantined.
+            processed_slice_count_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (!context_.engineShuttingDown() &&
+            tryHandoffToAnotherLocalWorker(slice)) {
+            processed_slice_count_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        slice->markFailed();
+        processed_slice_count_.fetch_add(1, std::memory_order_relaxed);
+        ++dropped;
+    }
+    if (dropped) {
+        LOG(WARNING) << "Dropped " << dropped
+                     << " unposted RDMA slice(s) on quarantined context "
+                     << context_.deviceName() << ": " << reason;
+    }
+    slices.clear();
+}
+
+bool WorkerPool::quarantineContext(const std::string &reason,
+                                   RdmaHcaQuarantineReason reason_code) {
+    if (!context_.markQuarantined(reason_code)) return false;
+    auto weak_self = context_.weak_from_this();
+    if (!weak_self.expired()) quarantine_retention_ = weak_self.lock();
+    {
+        std::lock_guard<std::mutex> lock(context_state_lock_);
+        breaker_reactivate_after_ns_ = 0;
+        recovery_activate_after_ns_.store(0, std::memory_order_relaxed);
+        context_disabling_event_.store(-1, std::memory_order_relaxed);
+    }
+    LOG(ERROR) << "Quarantining RDMA HCA " << context_.deviceName()
+               << " for process lifetime: " << reason;
+
+    SliceList unknown;
+    for (auto &shard : posted_slices_) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        unknown.insert(unknown.end(), shard.slices.begin(), shard.slices.end());
+        shard.slices.clear();
+    }
+    for (auto *slice : unknown) slice->markOutcomeUnknown();
+
+    // Worker threads exit as soon as they observe quarantine instead of
+    // posting again. Collect every never-posted slice here so a worker parked
+    // on the CV, or stuck forever inside a provider poll call, cannot strand
+    // work that is safe to hand off to another local HCA.
+    SliceList unposted = drainUnpostedQueues();
+    handoffOrFailUnposted(unposted, "context quarantined");
+
+    // Wake workers parked on the condition variable so they can exit.
+    cond_var_.notify_all();
+
+    // Publish the reduced topology only after callers can observe the terminal
+    // outcome. This metadata update can block on the control plane and must
+    // not delay OUTCOME_UNKNOWN propagation or local handoff.
+    if (!context_.engineShuttingDown()) refreshPublishedLocalTopology();
+    return true;
+}
+
+std::vector<Transport::Slice *> WorkerPool::drainUnpostedQueues() {
+    SliceList unposted;
+    for (int i = 0; i < worker_count_; ++i) {
+        // Same lock order as performPostSend (collective then worker queue).
+        // Holding both makes queue draining atomic with respect to that
+        // worker's own redispatch and with respect to concurrent producers.
+        std::lock_guard<std::mutex> collective_lock(
+            collective_slice_queue_lock_[i]);
+        std::lock_guard<std::mutex> worker_lock(worker_slice_queue_lock_[i]);
+        for (auto &entry : collective_slice_queue_[i]) {
+            unposted.insert(unposted.end(), entry.second.begin(),
+                            entry.second.end());
+            entry.second.clear();
+        }
+        for (auto &entry : pending_redispatch_[i]) {
+            unposted.insert(unposted.end(), entry.second.slices.begin(),
+                            entry.second.slices.end());
+            entry.second.slices.clear();
+        }
+        for (auto &entry : worker_slice_queue_[i]) {
+            unposted.insert(unposted.end(), entry.second.begin(),
+                            entry.second.end());
+            entry.second.clear();
+        }
+    }
+    return unposted;
 }
 
 int WorkerPool::postingThreadForPeer(const std::string &peer_nic_path) const {
@@ -826,6 +931,13 @@ WorkerPool::~WorkerPool() {
 
 int WorkerPool::submitPostSend(
     const std::vector<Transport::Slice *> &slice_list) {
+    if (context_.quarantined()) {
+        SliceList pending(slice_list.begin(), slice_list.end());
+        handoffOrFailUnposted(pending, "context already quarantined");
+        submitted_slice_count_.fetch_add(slice_list.size(),
+                                         std::memory_order_relaxed);
+        return 0;
+    }
 #ifdef CONFIG_CACHE_SEGMENT_DESC
     thread_local uint64_t tl_last_cache_ts = getCurrentTimeInNano();
     thread_local std::unordered_map<SegmentID,
@@ -990,6 +1102,13 @@ int WorkerPool::submitPostSend(
 
 void WorkerPool::enqueuePreparedSlices(const SliceList &slice_list,
                                        uint64_t submitted_slice_count) {
+    if (context_.quarantined()) {
+        SliceList pending(slice_list.begin(), slice_list.end());
+        handoffOrFailUnposted(pending, "context already quarantined");
+        submitted_slice_count_.fetch_add(submitted_slice_count,
+                                         std::memory_order_relaxed);
+        return;
+    }
     std::vector<SliceList> by_owner(static_cast<size_t>(worker_count_));
     for (auto *slice : slice_list) {
         const int owner_thread = postingThreadForPeer(slice->peerNicPath());
@@ -1008,6 +1127,32 @@ void WorkerPool::enqueuePreparedSlices(const SliceList &slice_list,
     }
 
     submitted_slice_count_.fetch_add(submitted_slice_count);
+    if (context_.quarantined()) {
+        // Quarantine raced the enqueue. Remove only the slices this call put
+        // into worker queues (never take the per-worker collective lock while
+        // another pool may be handing work to us, which could deadlock with
+        // two pools quarantining at once). Anything still queued afterwards is
+        // covered by quarantineContext().
+        std::unordered_set<Transport::Slice *> submitted(slice_list.begin(),
+                                                         slice_list.end());
+        SliceList pending;
+        for (int i = 0; i < worker_count_; ++i) {
+            std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[i]);
+            for (auto &entry : worker_slice_queue_[i]) {
+                auto &queue = entry.second;
+                for (auto it = queue.begin(); it != queue.end();) {
+                    if (submitted.count(*it)) {
+                        pending.push_back(*it);
+                        it = queue.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+        handoffOrFailUnposted(pending, "context quarantined during enqueue");
+        return;
+    }
     if (submitted_slice_count &&
         parked_worker_count_.load(std::memory_order_acquire) > 0) {
         std::lock_guard<std::mutex> lock(cond_mutex_);
@@ -1068,6 +1213,7 @@ void WorkerPool::markContextSuccess() {
 
 bool WorkerPool::tryReactivateContext(uint64_t now_ns) {
     std::lock_guard<std::mutex> lock(context_state_lock_);
+    if (context_.quarantined()) return false;
     if (breaker_reactivate_after_ns_ == 0 ||
         now_ns < breaker_reactivate_after_ns_ ||
         recovery_activate_after_ns_.load(std::memory_order_relaxed) != 0) {
@@ -1093,32 +1239,41 @@ void WorkerPool::resetContextBreaker(bool context_active) {
     std::lock_guard<std::mutex> lock(context_state_lock_);
     breaker_reactivate_after_ns_ = 0;
     context_failure_count_.store(0, std::memory_order_relaxed);
+    if (context_.quarantined()) context_active = false;
     if (context_active)
         context_disabling_event_.store(-1, std::memory_order_relaxed);
     context_.set_active(context_active);
 }
 
-void WorkerPool::trackPostedSlices(
+bool WorkerPool::tryTrackPostedSlices(
     const std::vector<Transport::Slice *> &slice_list, size_t first,
     size_t count) {
-    if (!globalConfig().track_rdma_posted_slices) return;
-
-    std::lock_guard<std::mutex> lock(posted_slices_mutex_);
-    for (size_t i = first; i < first + count; ++i)
-        posted_slices_.insert(slice_list[i]);
+    if (!count) return !context_.quarantined();
+    const size_t shard_index = postedShardIndex(slice_list[first]);
+    auto &shard = posted_slices_[shard_index];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    if (context_.quarantined()) return false;
+    for (size_t i = first; i < first + count; ++i) {
+        assert(postedShardIndex(slice_list[i]) == shard_index);
+        shard.slices.insert(slice_list[i]);
+    }
+    return true;
 }
 
 void WorkerPool::untrackPostedSlices(
     const std::vector<Transport::Slice *> &slice_list, size_t first,
     size_t count) {
-    if (!globalConfig().track_rdma_posted_slices) return;
-
-    std::lock_guard<std::mutex> lock(posted_slices_mutex_);
-    for (size_t i = first; i < first + count; ++i)
-        posted_slices_.erase(slice_list[i]);
+    for (size_t i = first; i < first + count; ++i) {
+        auto *slice = slice_list[i];
+        auto &shard = posted_slices_[postedShardIndex(slice)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        shard.slices.erase(slice);
+    }
 }
 
 void WorkerPool::performPostSend(int thread_id) {
+    std::lock_guard<std::mutex> queue_lock(
+        collective_slice_queue_lock_[thread_id]);
     auto &local_slice_queue = collective_slice_queue_[thread_id];
     auto &pending_setups = pending_setups_[thread_id];
     std::unordered_map<std::string, SliceList> incoming;
@@ -1127,6 +1282,22 @@ void WorkerPool::performPostSend(int thread_id) {
         std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[thread_id]);
         incoming.swap(worker_slice_queue_[thread_id]);
         incoming_cutoff = std::chrono::steady_clock::now();
+    }
+
+    if (context_.quarantined()) {
+        for (auto &entry : incoming)
+            handoffOrFailUnposted(entry.second,
+                                  "context quarantined before post");
+        for (auto &entry : local_slice_queue)
+            handoffOrFailUnposted(entry.second,
+                                  "context quarantined before post");
+        local_slice_queue.clear();
+        for (auto &entry : pending_redispatch_[thread_id]) {
+            auto slices = std::move(entry.second.slices);
+            handoffOrFailUnposted(slices,
+                                  "context quarantined before redispatch");
+        }
+        return;
     }
 
     // Process the old batch before merging submissions taken above. No slice
@@ -1230,6 +1401,11 @@ void WorkerPool::performPostSend(int thread_id) {
     SliceList failed_slice_list;
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
+        if (context_.quarantined()) {
+            handoffOrFailUnposted(entry.second,
+                                  "context quarantined while posting");
+            continue;
+        }
 
 #ifdef USE_FAKE_POST_SEND
         for (auto &slice : entry.second) slice->markSuccess();
@@ -1441,6 +1617,21 @@ void WorkerPool::performPostSend(int thread_id) {
     }
 
     if (!failed_slice_list.empty()) {
+        if (context_.quarantined()) {
+            SliceList unposted;
+            for (auto *slice : failed_slice_list) {
+                if (slice->status == Transport::Slice::POSTED) {
+                    slice->markOutcomeUnknown();
+                    processed_slice_count_.fetch_add(
+                        1, std::memory_order_relaxed);
+                } else {
+                    unposted.push_back(slice);
+                }
+            }
+            handoffOrFailUnposted(unposted,
+                                  "context quarantined after post attempt");
+            return;
+        }
         SliceList retry_list;
         SliceList local_retry_list;
         for (auto &slice : failed_slice_list) {
@@ -1465,6 +1656,7 @@ void WorkerPool::performPostSend(int thread_id) {
 int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     if (context_.cqCount() <= 0) return 0;
     if (thread_id < 0 || thread_id >= worker_count_) return 0;
+    if (context_.quarantined()) return 0;
 
     const uint64_t poll_ts = getCurrentTimeInNano();
     const uint64_t previous_poll_ts =
@@ -1488,8 +1680,12 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     if (!context_.cq(cq_index)) return 0;
     ibv_wc wc[kPollCount];
     int nr_poll = context_.poll(kPollCount, wc, cq_index);
+    if (context_.quarantined()) return 0;
     if (nr_poll < 0) {
         LOG(ERROR) << "Worker: Failed to poll completion queues";
+        quarantineContext("ibv_poll_cq returned an error on CQ " +
+                              std::to_string(cq_index),
+                          RdmaHcaQuarantineReason::kCqError);
         return nr_poll;
     }
     if (nr_poll == 0) return 0;
@@ -1544,9 +1740,10 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
                                         std::memory_order_relaxed);
         }
 #endif
-        if (globalConfig().track_rdma_posted_slices) {
-            std::lock_guard<std::mutex> lock(posted_slices_mutex_);
-            for (auto *slice : drained) posted_slices_.erase(slice);
+        for (auto *slice : drained) {
+            auto &shard = posted_slices_[postedShardIndex(slice)];
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.slices.erase(slice);
         }
         const ibv_wc_status prefix_status = wc[i].status == IBV_WC_WR_FLUSH_ERR
                                                 ? IBV_WC_WR_FLUSH_ERR
@@ -1802,6 +1999,19 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     }
 
     for (auto &slice : slice_list) {
+        if (__atomic_load_n(&slice->terminal_state, __ATOMIC_ACQUIRE) != 0) {
+            processed_slice_count_++;
+            continue;
+        }
+        if (context_.quarantined()) {
+            if (slice->status == Transport::Slice::POSTED) {
+                slice->markOutcomeUnknown();
+            } else if (!tryHandoffToAnotherLocalWorker(slice)) {
+                slice->markFailed();
+            }
+            processed_slice_count_++;
+            continue;
+        }
         if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
             slice->markFailed();
             processed_slice_count_++;
@@ -1958,6 +2168,12 @@ void WorkerPool::performPendingRedispatch(int thread_id) {
 }
 
 bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
+    if (context_.engineShuttingDown() ||
+        __atomic_load_n(&slice->terminal_state, __ATOMIC_ACQUIRE) != 0 ||
+        (context_.quarantined() &&
+         slice->status == Transport::Slice::POSTED)) {
+        return false;
+    }
     // Local failover changes only the source RNIC. Keep target_id,
     // peer_nic_path, dest_addr, and dest_rkey intact; only replace source_lkey
     // for the selected alternate local context.
@@ -1986,7 +2202,7 @@ bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
         if (device_id == current_ctx_id) continue;
 
         auto &alt_ctx = contexts[device_id];
-        if (!alt_ctx || !alt_ctx->active()) continue;
+        if (!alt_ctx || !alt_ctx->available()) continue;
 
         int buffer_id = -1;
         for (size_t idx = 0; idx < local_segment_desc->buffers.size(); ++idx) {
@@ -2043,6 +2259,13 @@ void WorkerPool::transferWorker(int thread_id) {
         globalConfig().rdma_worker_idle_spin_us * 1000;
     uint64_t last_wait_ts = getCurrentTimeInNano();
     while (workers_running_.load(std::memory_order_relaxed)) {
+        if (context_.quarantined()) {
+            // quarantineContext() already converted posted slices to
+            // OUTCOME_UNKNOWN and drained every never-posted queue (including
+            // this thread's, if it was parked or blocked in poll). Nothing
+            // remains that may safely touch the quarantined HCA.
+            break;
+        }
         auto processed_slice_count =
             processed_slice_count_.load(std::memory_order_relaxed);
         auto submitted_slice_count =
@@ -2067,8 +2290,10 @@ void WorkerPool::transferWorker(int thread_id) {
             continue;
         }
         performPostSend(thread_id);
+        if (context_.quarantined()) break;
 #ifndef USE_FAKE_POST_SEND
         performPollCq(thread_id);
+        if (context_.quarantined()) break;
 #endif
         last_wait_ts = getCurrentTimeInNano();
     }
@@ -2081,6 +2306,7 @@ int WorkerPool::doProcessContextEvents() {
     // are routine -- IBV_EVENT_COMM_EST fires once per connection -- and a
     // backlog delays every event behind it, port and device errors included.
     while (true) {
+        if (context_.quarantined() || context_.engineShuttingDown()) return 0;
         ibv_async_event event;
         bool event_acked = false;
         errno = 0;
@@ -2149,8 +2375,26 @@ bool WorkerPool::handleContextEvent(ibv_event_type event_type,
                                     bool injected_for_test,
                                     struct ibv_async_event *event) {
     if (event_type == IBV_EVENT_DEVICE_FATAL ||
-        event_type == IBV_EVENT_CQ_ERR || event_type == IBV_EVENT_WQ_FATAL ||
-        event_type == IBV_EVENT_PORT_ERR ||
+        event_type == IBV_EVENT_CQ_ERR || event_type == IBV_EVENT_WQ_FATAL) {
+        // These events invalidate the entire local HCA/CQ/device. Ack before
+        // touching any endpoint lock (the event handler itself may hold one),
+        // then permanently quarantine without issuing verbs teardown calls.
+        if (event != nullptr) ibv_ack_async_event(event);
+        const auto reason =
+            event_type == IBV_EVENT_CQ_ERR
+                ? RdmaHcaQuarantineReason::kCqError
+                : event_type == IBV_EVENT_WQ_FATAL
+                      ? RdmaHcaQuarantineReason::kWqFatal
+                      : RdmaHcaQuarantineReason::kDeviceFatal;
+        quarantineContext(
+            std::string(injected_for_test ? "injected fatal event: "
+                                          : "fatal async event: ") +
+                ibv_event_type_str(event_type),
+            reason);
+        return true;
+    }
+
+    if (event_type == IBV_EVENT_PORT_ERR ||
         event_type == IBV_EVENT_LID_CHANGE) {
         recovery_activate_after_ns_.store(0, std::memory_order_relaxed);
         // The async event now owns this context's inactive state. Clear the
@@ -2214,6 +2458,7 @@ bool WorkerPool::handleContextEvent(ibv_event_type event_type,
 void WorkerPool::scheduleContextRecovery(uint64_t delay_ns,
                                          bool override_breaker) {
     std::lock_guard<std::mutex> lock(context_state_lock_);
+    if (context_.quarantined()) return;
     // A redundant PORT_ACTIVE on an in-service context is not recovery
     // evidence: preserve its local-WC streak and do not arm a probe that
     // could later override a new local-WC trip.
@@ -2234,6 +2479,7 @@ void WorkerPool::scheduleContextRecovery(uint64_t delay_ns,
 }
 
 void WorkerPool::maybeActivateRecoveredContext() {
+    if (context_.quarantined()) return;
     uint64_t activate_after =
         recovery_activate_after_ns_.load(std::memory_order_relaxed);
     if (activate_after == 0 ||
@@ -2271,7 +2517,7 @@ void WorkerPool::maybeActivateRecoveredContext() {
 }
 
 void WorkerPool::resumePausedContext() {
-    if (context_.active()) return;
+    if (context_.quarantined() || context_.active()) return;
     if (recovery_activate_after_ns_.load(std::memory_order_relaxed) != 0)
         return;
     {
@@ -2302,8 +2548,15 @@ void WorkerPool::resumePausedContext() {
 
 bool WorkerPool::hasAvailablePeerRailAlternative(
     Transport::Slice *slice, const std::string &failed_peer_path) {
+    return hasAvailablePeerRailAlternative(slice->target_id, slice->rdma.dest_addr,
+                                           slice->length, failed_peer_path);
+}
+
+bool WorkerPool::hasAvailablePeerRailAlternative(
+    SegmentID target_id, uint64_t dest_addr, size_t length,
+    const std::string &failed_peer_path) {
     auto peer_segment_desc =
-        context_.engine().meta()->getCachedSegmentDescByID(slice->target_id);
+        context_.engine().meta()->getCachedSegmentDescByID(target_id);
     if (!peer_segment_desc) return false;
 
     int buffer_id = -1;
@@ -2311,8 +2564,7 @@ bool WorkerPool::hasAvailablePeerRailAlternative(
         auto &buffer = peer_segment_desc->buffers[idx];
         uint64_t buffer_start = reinterpret_cast<uint64_t>(buffer.addr);
         uint64_t buffer_end = buffer_start + buffer.length;
-        if (buffer_start <= slice->rdma.dest_addr &&
-            slice->rdma.dest_addr + slice->length <= buffer_end) {
+        if (buffer_start <= dest_addr && dest_addr + length <= buffer_end) {
             buffer_id = static_cast<int>(idx);
             break;
         }
@@ -2343,7 +2595,7 @@ void WorkerPool::refreshPublishedLocalTopology() {
     auto updated_desc = std::make_shared<RdmaTransport::SegmentDesc>(*desc);
     updated_desc->topology = *context_.engine().local_topology_;
     for (const auto &context : context_.engine().context_list_) {
-        if (context->active()) continue;
+        if (context->available()) continue;
         updated_desc->topology.disableDevice(context->deviceName());
     }
 
@@ -2380,6 +2632,7 @@ void WorkerPool::monitorWorker() {
     auto last_reset_ts = getCurrentTimeInNano();
     CqTimeoutDiagnostic cq_timeout_diagnostic;
     while (workers_running_) {
+        if (context_.engineShuttingDown() || context_.quarantined()) return;
         const uint64_t current_ts =
             static_cast<uint64_t>(getCurrentTimeInNano());
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
@@ -2405,9 +2658,105 @@ void WorkerPool::monitorWorker() {
         }
 
         int64_t cq_outstanding = 0;
+        const uint64_t quarantine_window_ns =
+            std::max<uint64_t>(1, globalConfig().rdma_cq_quarantine_ms) *
+            1000000ull;
+        if (cq_quarantine_state_.size() !=
+            static_cast<size_t>(context_.cqCount()))
+            cq_quarantine_state_.resize(static_cast<size_t>(context_.cqCount()));
         for (int cq_index = 0; cq_index < context_.cqCount(); ++cq_index) {
-            cq_outstanding += context_.cqOutstandingCount(cq_index)->load(
-                std::memory_order_relaxed);
+            const auto health = context_.cqHealth(cq_index);
+            cq_outstanding += health.outstanding;
+            auto &state = cq_quarantine_state_[static_cast<size_t>(cq_index)];
+
+            // A worker blocked inside ibv_poll_cq is the clearest CQ-stall
+            // signature. Detect it even when the outstanding counter has
+            // already been adjusted by an unusual provider path.
+            if (health.in_poll && health.poll_enter_ns > 0 &&
+                current_ts >= health.poll_enter_ns &&
+                current_ts - health.poll_enter_ns >= quarantine_window_ns) {
+                quarantineContext(
+                    "CQ " + std::to_string(cq_index) +
+                        " poll_cq blocked for " +
+                        std::to_string(
+                            (current_ts - health.poll_enter_ns) / 1000000ull) +
+                        "ms",
+                    RdmaHcaQuarantineReason::kCqPollStall);
+                return;
+            }
+
+            if (health.outstanding <= 0) {
+                state = {};
+                continue;
+            }
+            if (state.outstanding_since_ns == 0 ||
+                state.outstanding_since_ns > current_ts)
+                state.outstanding_since_ns = current_ts;
+            if (health.completed != state.progress_seen) {
+                state.progress_seen = health.completed;
+                state.last_progress_ns = health.last_progress_ns != 0
+                                             ? health.last_progress_ns
+                                             : current_ts;
+                state.outstanding_since_ns = current_ts;
+                state.unattributed_logged = false;
+                continue;
+            }
+
+            const uint64_t progress_ref =
+                std::max(state.outstanding_since_ns, state.last_progress_ns);
+            if (current_ts < progress_ref ||
+                current_ts - progress_ref < quarantine_window_ns)
+                continue;
+
+            // Inspect the slices actually posted to this CQ. A single peer
+            // rail with no progress is far more likely to be a dead remote
+            // path than a broken local CQ, so pause that peer rail and keep
+            // the local HCA usable. Only evidence spanning multiple peers on
+            // the same CQ is escalated to a permanent local HCA quarantine.
+            std::unordered_set<std::string> peers;
+            for (auto &shard : posted_slices_) {
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                for (auto *slice : shard.slices) {
+                    if (slice->rdma.cq_index != cq_index) continue;
+                    peers.insert(slice->peerNicPath());
+                }
+            }
+            if (peers.empty()) {
+                if (!state.unattributed_logged) {
+                    LOG(WARNING)
+                        << "CQ " << cq_index << " on " << context_.deviceName()
+                        << " reports outstanding=" << health.outstanding
+                        << " but no tracked posted slice is attributable; "
+                           "keeping the HCA available";
+                    state.unattributed_logged = true;
+                }
+                state.outstanding_since_ns = current_ts;
+                continue;
+            }
+            if (peers.size() == 1) {
+                const std::string &peer = *peers.begin();
+                // Pausing an already-paused rail again would only spam logs.
+                if (isRailAvailable(peer)) {
+                    markRailFailed(peer, /*immediate_pause=*/true);
+                    LOG(WARNING)
+                        << "CQ " << cq_index << " on " << context_.deviceName()
+                        << " has no progress for "
+                        << quarantine_window_ns / 1000000ull
+                        << "ms with a single peer rail; pausing peer " << peer
+                        << " instead of quarantining the local HCA";
+                }
+                state.outstanding_since_ns = current_ts;
+                continue;
+            }
+
+            quarantineContext(
+                "CQ " + std::to_string(cq_index) + " has outstanding=" +
+                    std::to_string(health.outstanding) +
+                    " and no completion progress for " +
+                    std::to_string((current_ts - progress_ref) / 1000000ull) +
+                    "ms across " + std::to_string(peers.size()) + " peers",
+                RdmaHcaQuarantineReason::kCqNoProgress);
+            return;
         }
         const uint64_t processed_count =
             processed_slice_count_.load(std::memory_order_relaxed);
@@ -2442,9 +2791,9 @@ void WorkerPool::monitorWorker() {
                     uint64_t sample_dest_addr = 0;
                 };
                 std::unordered_map<std::string, StuckGroup> stuck_groups;
-                {
-                    std::lock_guard<std::mutex> lock(posted_slices_mutex_);
-                    for (auto *slice : posted_slices_) {
+                for (auto &shard : posted_slices_) {
+                    std::lock_guard<std::mutex> lock(shard.mutex);
+                    for (auto *slice : shard.slices) {
                         auto &group = stuck_groups[slice->peerNicPath()];
                         group.slice_count++;
                         group.total_bytes += slice->length;

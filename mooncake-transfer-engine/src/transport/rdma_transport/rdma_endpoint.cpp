@@ -98,6 +98,16 @@ RdmaEndPoint::RdmaEndPoint(RdmaContext &context)
       cq_outstanding_(nullptr) {}
 
 RdmaEndPoint::~RdmaEndPoint() {
+    if (context_.quarantined()) {
+        // A provider call may still own this endpoint's QP/CQ resources. The
+        // RDMA context is retained for the process lifetime, and so are its
+        // endpoints and the host-side tracking arrays reachable from them.
+        LOG(ERROR) << "Retaining endpoint on quarantined RDMA context "
+                   << context_.deviceName() << " peer=" << peer_nic_path_;
+        (void)notify_.send_buffer.release();
+        (void)notify_.recv_buffer.release();
+        return;
+    }
     // In normal flow, beginDestroy()+finishDestroy() should have been
     // called already via endpoint_store. This is a fallback for abnormal
     // shutdown (e.g., process exit). Keyed on wr_depth_list_ as well:
@@ -119,6 +129,7 @@ RdmaEndPoint::~RdmaEndPoint() {
 int RdmaEndPoint::construct(ibv_cq *cq, size_t num_qp_list,
                             size_t max_sge_per_wr, size_t max_wr_depth,
                             size_t max_inline_bytes) {
+    if (context_.quarantined()) return ERR_CONTEXT;
     if (status_.load(std::memory_order_relaxed) != INITIALIZING) {
         LOG(ERROR) << "Endpoint has already been constructed";
         return ERR_ENDPOINT;
@@ -173,6 +184,7 @@ int RdmaEndPoint::construct(ibv_cq *cq, size_t num_qp_list,
 }
 
 int RdmaEndPoint::reconstruct() {
+    if (context_.quarantined()) return ERR_CONTEXT;
     // Invalidate any handshake that captured the previous QP set, even when
     // reconstruction fails before fresh QPs can be created.
     ++qp_generation_;
@@ -211,6 +223,12 @@ int RdmaEndPoint::deconstruct() {
 }
 
 int RdmaEndPoint::deconstructLocked() {
+    if (context_.quarantined()) {
+        // Quarantine forbids every verbs mutation/destroy call on this HCA.
+        LOG(ERROR) << "Refusing to destroy QP on quarantined RDMA context "
+                   << context_.deviceName();
+        return 0;
+    }
     if (notify_.enabled) {
         int ret = closeNotification();
         if (ret) return ret;
@@ -277,6 +295,11 @@ void RdmaEndPoint::beginDestroyLocked() {
     inactive_time_.store(getCurrentTimeInNano(), std::memory_order_relaxed);
     active_.store(false, std::memory_order_release);
     status_.store(DESTROYING, std::memory_order_release);
+    if (context_.quarantined()) {
+        // Do not modify the QP state or touch the CQ. The endpoint stays in
+        // the endpoint store for its natural process lifetime.
+        return;
+    }
     if (notify_.enabled) stopNotification();
     ready_wait_start_ts_.store(0, std::memory_order_relaxed);
 
@@ -303,6 +326,7 @@ void RdmaEndPoint::beginDestroyLocked() {
 
 bool RdmaEndPoint::finishDestroy() {
     RWSpinlock::WriteGuard guard(lock_);
+    if (context_.quarantined()) return false;
     auto current_status = status_.load(std::memory_order_relaxed);
 
     // Gate 1: already done.
@@ -459,6 +483,7 @@ bool RdmaEndPoint::decodeNotification(const char *slot, size_t bytes,
 }
 
 int RdmaEndPoint::postNotificationReceive(size_t slot) {
+    if (context_.quarantined()) return ERR_CONTEXT;
     auto &s = notify_;
     ibv_sge sge{};
     sge.addr = reinterpret_cast<uint64_t>(s.recv_buffer.get() +
@@ -472,6 +497,7 @@ int RdmaEndPoint::postNotificationReceive(size_t slot) {
     return ibv_post_recv(s.qp, &wr, &bad) ? ERR_ENDPOINT : 0;
 }
 int RdmaEndPoint::constructNotification() {
+    if (context_.quarantined()) return ERR_CONTEXT;
     auto &s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     s.enabled = true;
@@ -517,6 +543,7 @@ uint32_t RdmaEndPoint::notificationQpNum() const {
 }
 int RdmaEndPoint::connectNotification(const ibv_gid &gid, uint32_t lid,
                                       uint32_t peer_qp, int local_gid_index) {
+    if (context_.quarantined()) return ERR_CONTEXT;
     auto &s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     if (s.error) return s.error;
@@ -568,6 +595,7 @@ int RdmaEndPoint::connectNotification(const ibv_gid &gid, uint32_t lid,
 }
 int RdmaEndPoint::sendNotification(
     const TransferMetadata::NotifyDesc &message) {
+    if (context_.quarantined()) return ERR_CONTEXT;
     if (!notificationFits(message)) return ERR_NOT_IMPLEMENTED;
     auto started = getCurrentTimeInNano();
     while (connected() && !readyToSend()) {
@@ -638,6 +666,7 @@ void RdmaEndPoint::handleNotificationCompletion(
     }
 }
 void RdmaEndPoint::stopNotification() {
+    if (context_.quarantined()) return;
     std::lock_guard<std::mutex> guard(notify_.mutex);
     notify_.fail(ERR_ENDPOINT);
     if (notify_.qp) {
@@ -647,6 +676,9 @@ void RdmaEndPoint::stopNotification() {
     }
 }
 int RdmaEndPoint::closeNotification() {
+    // Never destroy QP/MR backing buffers while an unknown WR may still
+    // reference them.
+    if (context_.quarantined()) return ERR_CONTEXT;
     auto &s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     s.fail(ERR_ENDPOINT);
@@ -1229,6 +1261,10 @@ void RdmaEndPoint::disconnect() {
 }
 
 int RdmaEndPoint::disconnectUnlocked() {
+    if (context_.quarantined()) {
+        active_.store(false, std::memory_order_release);
+        return 0;
+    }
     auto curr_status = status_.load(std::memory_order_acquire);
     if (!isConnectedStatus(curr_status) && curr_status != CONNECTING) return 0;
     ready_wait_start_ts_.store(0, std::memory_order_relaxed);
@@ -1350,7 +1386,7 @@ int RdmaEndPoint::submitPostSend(
     std::vector<Transport::Slice *> &failed_slice_list) {
 #endif
     RWSpinlock::WriteGuard guard(lock_);
-    if (!active_.load(std::memory_order_acquire) ||
+    if (context_.quarantined() || !active_.load(std::memory_order_acquire) ||
         status_.load(std::memory_order_relaxed) != CONNECTED) {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         const size_t requested = std::min(slice_list.size(), max_count);
@@ -1410,6 +1446,11 @@ int RdmaEndPoint::submitPostSend(
         // All WRs of this chain go out in one ibv_post_send below, so stamp
         // them with one clock read rather than one per WR under lock_.
         const int64_t post_ts = getCurrentTimeInNano();
+        const int endpoint_cq_index = cqIndex();
+        const int posted_cq_index =
+            endpoint_cq_index >= 0
+                ? endpoint_cq_index
+                : context_.cqIndexForPeer(slice_list[start]->peerNicPath());
         for (int i = 0; i < wr_count; ++i) {
             auto *slice = slice_list[start + i];
             slice->rdma.endpoint = this;
@@ -1437,15 +1478,62 @@ int RdmaEndPoint::submitPostSend(
             slice->status = Transport::Slice::POSTED;
             slice->rdma.qp_depth = &wr_depth_list_[qp_index];
             slice->rdma.qp_index = static_cast<int>(qp_index);
+            slice->rdma.cq_index = posted_cq_index;
         }
 
+        // The HCA may have been quarantined while this chain was being
+        // assembled. Nothing has been posted yet, so these slices remain
+        // safely retryable on another local HCA.
+        if (context_.quarantined()) {
+            for (int i = 0; i < wr_count; ++i) {
+                auto *slice = slice_list[start + i];
+                slice->status = Transport::Slice::PENDING;
+                failed_slice_list.push_back(slice);
+            }
+            total_posted += wr_count;
+            cursor += wr_count;
+            break;
+        }
+
+        // Commit the whole chain to the posted registry while checking
+        // quarantine under the same shard lock. If quarantine won, none of
+        // these slices were registered and they can be handed to another HCA.
+        if (!context_.tryTrackPostedSlices(slice_list, start, wr_count)) {
+            for (int i = 0; i < wr_count; ++i) {
+                auto *slice = slice_list[start + i];
+                slice->status = Transport::Slice::PENDING;
+                failed_slice_list.push_back(slice);
+            }
+            total_posted += wr_count;
+            cursor += wr_count;
+            break;
+        }
+        if (context_.quarantined()) {
+            // A concurrent quarantine may already have snapshotted this chain.
+            // Do not post it or hand it off; record the conservative terminal
+            // outcome so it cannot race with a later completion claim.
+            context_.untrackPostedSlices(slice_list, start, wr_count);
+            for (int i = 0; i < wr_count; ++i)
+                slice_list[start + i]->markOutcomeUnknown();
+            total_posted += wr_count;
+            cursor += wr_count;
+            break;
+        }
         ibv_send_wr *bad_wr = nullptr;
         wr_depth_list_[qp_index].fetch_add(wr_count, std::memory_order_acq_rel);
         cq_outstanding_->fetch_add(wr_count, std::memory_order_acq_rel);
-        // Register before ringing the doorbell. A fast completion may otherwise
-        // be polled before the diagnostic registry sees the slice.
-        context_.trackPostedSlices(slice_list, start, wr_count);
         int rc = ibv_post_send(qp_list_[qp_index], wr_list.data(), &bad_wr);
+        if (context_.quarantined()) {
+            // The doorbell may have reached hardware before the detector set
+            // quarantine. Conservatively mark the whole chain as outcome
+            // unknown; none of these slices may be retried or freed.
+            context_.untrackPostedSlices(slice_list, start, wr_count);
+            for (int i = 0; i < wr_count; ++i)
+                slice_list[start + i]->markOutcomeUnknown();
+            total_posted += wr_count;
+            cursor += wr_count;
+            break;
+        }
         size_t posted = static_cast<size_t>(wr_count);
         if (rc) {
             LOG(ERROR) << "Failed to ibv_post_send: " << strerror(rc);
@@ -1588,6 +1676,7 @@ int RdmaEndPoint::doSetupConnection(int qp_index, const ibv_gid &peer_gid,
                                     uint32_t peer_lid, uint32_t peer_qp_num,
                                     int local_gid_index, std::string *reply_msg,
                                     SetupConnectionFailureInfo *failure_info) {
+    if (context_.quarantined()) return ERR_CONTEXT;
     if (qp_index < 0 || qp_index >= (int)qp_list_.size())
         return ERR_INVALID_ARGUMENT;
     auto &qp = qp_list_[qp_index];

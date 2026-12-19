@@ -93,18 +93,46 @@ enum class GidRefreshResult {
 };
 
 struct RdmaCq {
-    RdmaCq() : native(nullptr), outstanding(0) {}
+    RdmaCq() = default;
     RdmaCq(const RdmaCq &) = delete;
     RdmaCq &operator=(const RdmaCq &) = delete;
     RdmaCq(RdmaCq &&other) noexcept
         : native(other.native),
-          outstanding(other.outstanding.load(std::memory_order_relaxed)) {
+          outstanding(other.outstanding.load(std::memory_order_relaxed)),
+          completed(other.completed.load(std::memory_order_relaxed)),
+          last_progress_ns(
+              other.last_progress_ns.load(std::memory_order_relaxed)),
+          poll_enter_ns(other.poll_enter_ns.load(std::memory_order_relaxed)),
+          in_poll(other.in_poll.load(std::memory_order_relaxed)) {
         other.native = nullptr;
     }
     RdmaCq &operator=(RdmaCq &&) = delete;
 
-    ibv_cq *native;
-    std::atomic<int> outstanding;
+    ibv_cq *native = nullptr;
+    std::atomic<int> outstanding{0};
+    // Per-CQ health evidence. A worker blocked inside ibv_poll_cq leaves
+    // in_poll set, while a live poller advances completed/last_progress_ns.
+    std::atomic<uint64_t> completed{0};
+    std::atomic<uint64_t> last_progress_ns{0};
+    std::atomic<uint64_t> poll_enter_ns{0};
+    std::atomic<bool> in_poll{false};
+};
+
+enum class RdmaHcaQuarantineReason : uint8_t {
+    kNone = 0,
+    kCqPollStall,
+    kCqNoProgress,
+    kCqError,
+    kDeviceFatal,
+    kWqFatal,
+};
+
+struct RdmaCqHealth {
+    int outstanding = 0;
+    uint64_t completed = 0;
+    uint64_t last_progress_ns = 0;
+    uint64_t poll_enter_ns = 0;
+    bool in_poll = false;
 };
 
 struct MemoryRegionMeta {
@@ -137,7 +165,7 @@ struct DmabufExport {
 
 // RdmaContext represents the set of resources controlled by each local NIC,
 // including Memory Region, CQ, EndPoint (QPs), etc.
-class RdmaContext {
+class RdmaContext : public std::enable_shared_from_this<RdmaContext> {
    public:
     friend class RdmaContextTestPeer;
     friend class WorkerPool;
@@ -212,8 +240,34 @@ class RdmaContext {
    public:
     bool active() const { return active_.load(std::memory_order_acquire); }
 
+    // A quarantined HCA is permanently unavailable for the rest of this
+    // process. Its verbs resources may still be owned by a stuck provider
+    // call, so they are intentionally retained instead of torn down.
+    bool quarantined() const {
+        return quarantined_.load(std::memory_order_acquire);
+    }
+
+    bool available() const { return active() && !quarantined(); }
+
+    bool markQuarantined(RdmaHcaQuarantineReason reason);
+    RdmaHcaQuarantineReason quarantineReason() const {
+        return static_cast<RdmaHcaQuarantineReason>(
+            quarantine_reason_.load(std::memory_order_acquire));
+    }
+    uint64_t quarantinedAtNs() const {
+        return quarantined_at_ns_.load(std::memory_order_acquire);
+    }
+
     void set_active(bool flag) {
-        active_.store(flag, std::memory_order_release);
+        if (!flag) {
+            active_.store(false, std::memory_order_release);
+            return;
+        }
+        if (quarantined()) return;
+        active_.store(true, std::memory_order_release);
+        // Close the race with a concurrent quarantine that won between the
+        // check above and the store.
+        if (quarantined()) active_.store(false, std::memory_order_release);
     }
 
    public:
@@ -342,6 +396,17 @@ class RdmaContext {
         return &cq_list_[cq_index].outstanding;
     }
 
+    RdmaCqHealth cqHealth(int cq_index) const;
+
+    // Used by RdmaTransport teardown so a retained WorkerPool never
+    // dereferences a destroyed engine while a provider call is still stuck.
+    bool engineShuttingDown() const {
+        return engine_shutting_down_.load(std::memory_order_acquire);
+    }
+    void markEngineShuttingDown() {
+        engine_shutting_down_.store(true, std::memory_order_release);
+    }
+
     int cqCount() const { return cq_list_.size(); }
     int postingThreadForPeer(const std::string &peer_nic_path) const;
     int cqIndexForPostingThread(int thread_id) const;
@@ -376,8 +441,8 @@ class RdmaContext {
    public:
     int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
 
-    void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
-                           size_t first, size_t count);
+    bool tryTrackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
+                              size_t first, size_t count);
     void untrackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
                              size_t first, size_t count);
 
@@ -447,6 +512,11 @@ class RdmaContext {
     std::shared_ptr<WorkerPool> worker_pool_;
 
     std::atomic<bool> active_;
+    std::atomic<bool> quarantined_{false};
+    std::atomic<uint8_t> quarantine_reason_{
+        static_cast<uint8_t>(RdmaHcaQuarantineReason::kNone)};
+    std::atomic<uint64_t> quarantined_at_ns_{0};
+    std::atomic<bool> engine_shutting_down_{false};
 };
 
 }  // namespace mooncake

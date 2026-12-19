@@ -1458,6 +1458,44 @@ TEST_F(TransportTest, ZeroGraceKeepsImmediateDeferral) {
                                                                batch_id));
 }
 
+TEST_F(TransportTest, OutcomeUnknownPreventsBatchRelease) {
+    MultiTransport multi_transport(nullptr, "outcome-unknown-test:1234");
+
+    // Keep the batch descriptor on the stack: freeBatchID must return before
+    // deleting it, so this also proves the unknown path never deletes or calls
+    // the caller cleanup callback.
+    Transport::BatchDesc batch;
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    auto& task = batch.task_list.emplace_back();
+    task.batch_id = batch.id;
+    task.slice_count = 1;
+    auto* slice = new Transport::Slice();
+    slice->task = &task;
+    slice->length = 64;
+    slice->status = Transport::Slice::PENDING;
+    task.slice_list.push_back(slice);
+    slice->markOutcomeUnknown();
+
+    EXPECT_TRUE(task.outcome_unknown);
+    EXPECT_TRUE(batch.has_outcome_unknown.load(std::memory_order_acquire));
+
+    TransferStatus status;
+    ASSERT_TRUE(multi_transport.getTransferStatus(batch.id, 0, status).ok());
+    EXPECT_EQ(status.s, Transport::TransferStatusEnum::OUTCOME_UNKNOWN);
+
+    TransferStatus batch_status;
+    ASSERT_TRUE(
+        multi_transport.getBatchTransferStatus(batch.id, batch_status).ok());
+    EXPECT_EQ(batch_status.s, Transport::TransferStatusEnum::OUTCOME_UNKNOWN);
+
+    bool before_delete_called = false;
+    Status free_status = multi_transport.freeBatchID(
+        batch.id, [&] { before_delete_called = true; });
+    EXPECT_TRUE(free_status.IsBatchOutcomeUnknown());
+    EXPECT_FALSE(before_delete_called);
+}
+
 TEST_F(TransportTest, TransferTaskDestructorRunsSliceCleanup) {
     int cleanup_count = 0;
     {

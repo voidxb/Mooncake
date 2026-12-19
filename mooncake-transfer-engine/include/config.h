@@ -158,6 +158,13 @@ struct GlobalConfig {
     // so a breaker trip cannot recreate the legacy permanent latch. Override
     // via MC_CONTEXT_PAUSE_TTL_MS.
     int context_pause_ttl_ms = 5000;
+    // A CQ that makes no completion progress (or leaves a worker blocked
+    // inside ibv_poll_cq) for this long is treated as a permanent local HCA
+    // fault. The HCA is quarantined for the process lifetime instead of being
+    // auto-reactivated. Keep this below Store owner-push execution/RPC
+    // timeouts so readers fail with Unknown before timing out in RPC. Override
+    // via MC_RDMA_CQ_QUARANTINE_MS.
+    uint64_t rdma_cq_quarantine_ms = 10000;
     uint16_t rpc_min_port = 15000;
     uint16_t rpc_max_port = 17000;
     bool use_ipv6 = false;

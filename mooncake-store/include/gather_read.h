@@ -163,6 +163,10 @@ class GatherReadService {
     uint16_t port() const;
     void addSource(void* base, size_t bytes);
     void removeSource(void* base);
+    // False when no local HCA remains usable after a permanent quarantine.
+    // The owner unpublishes its gather endpoint and reports not-ready so the
+    // platform can restart it.
+    bool healthy() const;
 
    private:
     class Impl;
@@ -175,6 +179,9 @@ class GatherReadOperation {
     GatherReadResult wait() const;
     // Pending means no cancellation: the destination must remain live.
     GatherReadResult waitFor(std::chrono::milliseconds timeout) const;
+    // Move the destination lifetime into a process-lifetime quarantine holder.
+    // Used when the operation times out with an unknowable write outcome.
+    void quarantineDestination();
 
    private:
     struct State;
@@ -187,6 +194,7 @@ class GatherReadBatchOperation {
    public:
     GatherReadBatchResult wait() const;
     GatherReadBatchResult waitFor(std::chrono::milliseconds timeout) const;
+    void quarantineDestination();
 
    private:
     struct State;

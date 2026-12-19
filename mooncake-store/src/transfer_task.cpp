@@ -955,6 +955,7 @@ void TransferEngineOperationState::check_task_status() {
             case TransferStatusEnum::FAILED:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
+            case TransferStatusEnum::OUTCOME_UNKNOWN:
 #ifndef USE_ASCEND_DIRECT
                 VLOG(1) << "Transfer failed for batch " << batch_id_ << " task "
                         << i << " with status " << static_cast<int>(status.s);

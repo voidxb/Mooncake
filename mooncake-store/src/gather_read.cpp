@@ -14,6 +14,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -201,6 +202,22 @@ GatherReadResult rejected(std::string error) {
 bool contains(uint64_t base, uint64_t size, uint64_t address, uint64_t bytes) {
     return address >= base && bytes <= size && address - base <= size - bytes;
 }
+
+bool rangesOverlap(uint64_t a, uint64_t a_len, uint64_t b, uint64_t b_len) {
+    if (!a_len || !b_len) return false;
+    return a < b ? b - a < a_len : a - b < b_len;
+}
+
+// Keep an unknowable destination mapping alive until process exit. The owner
+// may still hold DMA targeted at this range even after the client operation
+// has been released with Unknown.
+void QuarantineDestinationLifetime(std::shared_ptr<void> lifetime) {
+    if (!lifetime) return;
+    static auto *mutex = new std::mutex();
+    static auto *retained = new std::vector<std::shared_ptr<void>>();
+    std::lock_guard<std::mutex> lock(*mutex);
+    retained->push_back(std::move(lifetime));
+}
 }  // namespace
 
 class GatherReadService::Impl {
@@ -209,10 +226,15 @@ class GatherReadService::Impl {
         BatchID batch = INVALID_BATCH_ID;
         size_t chunk = 0;
         bool submitted = false;
+        bool outcome_unknown = false;
         std::vector<TransferRequest> request{1};
     };
     struct Worker {
         std::atomic<bool> busy{false};
+        // Serializes retirement and lets a replacement be built before the
+        // worker is removed, avoiding a transient not-ready flap in healthy().
+        std::atomic<bool> retiring{false};
+        std::atomic<bool> quarantined{false};
         std::shared_ptr<void> staging;
         std::vector<Slot> slots;
     };
@@ -245,52 +267,125 @@ class GatherReadService::Impl {
         auto local =
             engine_->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
         owner_name_ = owner_name.empty() && local ? local->name : owner_name;
-        for (size_t i = 0; i < options.workers; ++i) {
-            auto worker = std::make_unique<Worker>();
-            const size_t size = options.chunk_bytes * options.pipeline_depth;
-            void* memory = nullptr;
-            if (posix_memalign(&memory, 4096, size) != 0)
-                throw std::bad_alloc();
-            std::memset(memory, 0, size);
-            if (engine_->registerLocalMemory(memory, size, kWildcardLocation,
-                                             false) != 0) {
-                std::free(memory);
-                throw std::runtime_error(
-                    "cannot register gather staging memory");
-            }
-            worker->staging =
-                std::shared_ptr<void>(memory, [engine = engine_](void* p) {
-                    if (engine->unregisterLocalMemory(p) == 0)
-                        std::free(p);
-                    else
-                        LOG(ERROR) << "gather staging unregister failed; "
-                                      "retaining allocation";
-                });
-            worker->slots.resize(options.pipeline_depth);
-            workers_.push_back(std::move(worker));
+        for (size_t i = 0; i < options.workers; ++i)
+            workers_.push_back(createWorker());
+    }
+
+    std::shared_ptr<Worker> createWorker() {
+        auto worker = std::make_shared<Worker>();
+        const size_t size = options_.chunk_bytes * options_.pipeline_depth;
+        void* memory = nullptr;
+        if (posix_memalign(&memory, 4096, size) != 0)
+            throw std::bad_alloc();
+        std::memset(memory, 0, size);
+        if (engine_->registerLocalMemory(memory, size, kWildcardLocation,
+                                         false) != 0) {
+            std::free(memory);
+            throw std::runtime_error(
+                "cannot register gather staging memory");
         }
+        worker->staging =
+            std::shared_ptr<void>(memory, [engine = engine_](void* p) {
+                if (engine->unregisterLocalMemory(p) == 0)
+                    std::free(p);
+                else
+                    LOG(WARNING) << "gather staging unregister failed; "
+                                    "retaining allocation";
+            });
+        worker->slots.resize(options_.pipeline_depth);
+        return worker;
+    }
+
+    // A worker that observed OUTCOME_UNKNOWN may own an in-flight DMA to its
+    // staging MR and batch descriptors. Keep it (and its staging allocation)
+    // alive for the process lifetime, then replenish the pool with a fresh
+    // worker if a healthy HCA remains. Without replenishment one quarantined
+    // HCA would permanently consume a gather worker slot on every encounter,
+    // eventually disabling a multi-HCA owner that still has healthy HCAs.
+    static void retainWorker(std::shared_ptr<Worker> worker) {
+        static auto* mutex = new std::mutex();
+        static auto* retained = new std::vector<std::shared_ptr<Worker>>();
+        std::lock_guard<std::mutex> lock(*mutex);
+        retained->push_back(std::move(worker));
+    }
+
+    void retireWorker(const std::shared_ptr<Worker>& worker) {
+        if (!worker ||
+            worker->retiring.exchange(true, std::memory_order_acq_rel))
+            return;
+        auto keep = worker;
+        std::shared_ptr<Worker> replacement;
+        if (hasHealthyHca()) {
+            try {
+                replacement = createWorker();
+            } catch (const std::exception& e) {
+                LOG(ERROR) << "Failed to create replacement gather worker after "
+                              "quarantine: "
+                           << e.what();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(workers_mutex_);
+            worker->quarantined.store(true, std::memory_order_release);
+            auto it = std::find_if(workers_.begin(), workers_.end(),
+                                   [&](const auto& candidate) {
+                                       return candidate.get() == keep.get();
+                                   });
+            if (it != workers_.end()) workers_.erase(it);
+            if (replacement &&
+                workers_.size() < static_cast<size_t>(options_.workers))
+                workers_.push_back(std::move(replacement));
+        }
+        workers_cv_.notify_all();
+        retainWorker(std::move(keep));
     }
 
     ~Impl() {
         if (server_) server_->stop();
     }
 
-    Worker* acquireWorker() {
+    bool hasHealthyHca() const {
+        Transport *transport = engine_->getTransport(OwnerPushProtocol());
+        if (!transport) transport = engine_->getTransport("rdma");
+        // A service constructed on a non-RDMA engine (for example a unit test
+        // using TCP) has no owner-push HCA to quarantine. Let the existing
+        // descriptor validation reject that protocol as before.
+        return !transport || transport->hasUsableDevice();
+    }
+
+    bool hasHealthyWorker() const {
+        std::lock_guard lock(workers_mutex_);
+        return std::any_of(workers_.begin(), workers_.end(),
+                           [](const auto& worker) {
+                               return !worker->quarantined.load(
+                                   std::memory_order_acquire);
+                           });
+    }
+
+    std::shared_ptr<Worker> acquireWorker() {
         std::unique_lock lock(workers_mutex_);
         const auto deadline = std::chrono::steady_clock::now() + queue_timeout_;
         for (;;) {
+            size_t healthy_workers = 0;
             for (auto& candidate : workers_) {
+                if (candidate->quarantined.load(std::memory_order_acquire))
+                    continue;
+                ++healthy_workers;
                 bool idle = false;
                 if (candidate->busy.compare_exchange_strong(idle, true))
-                    return candidate.get();
+                    return candidate;
             }
+            if (!healthy_workers) return nullptr;
             if (workers_cv_.wait_until(lock, deadline) ==
                 std::cv_status::timeout)
                 return nullptr;
         }
     }
 
-    void releaseWorker(Worker* worker) {
+    void releaseWorker(const std::shared_ptr<Worker>& worker) {
+        if (!worker ||
+            worker->quarantined.load(std::memory_order_acquire))
+            return;
         {
             std::lock_guard lock(workers_mutex_);
             worker->busy.store(false);
@@ -300,24 +395,51 @@ class GatherReadService::Impl {
 
     Status drain(Slot& slot) {
         if (slot.batch == INVALID_BATCH_ID) return Status::OK();
+        if (slot.outcome_unknown)
+            return Status::BatchOutcomeUnknown(
+                "gather RDMA write outcome is permanently unknown");
         Status result = Status::OK();
         size_t polls = 0;
         while (true) {
             TransferStatus progress;
             auto status = engine_->getTransferStatus(slot.batch, 0, progress);
+            if (status.IsBatchOutcomeUnknown()) {
+                slot.outcome_unknown = true;
+                return status;
+            }
             if (!status.ok()) {
                 result = status;
                 // Submission can fail before publishing task 0. Only an
                 // empty/completed batch is safe to release in that case.
                 status = engine_->getBatchTransferStatus(slot.batch, progress);
+                if (status.IsBatchOutcomeUnknown()) {
+                    slot.outcome_unknown = true;
+                    return status;
+                }
+                if (status.ok() &&
+                    progress.s == TransferStatusEnum::OUTCOME_UNKNOWN) {
+                    slot.outcome_unknown = true;
+                    return Status::BatchOutcomeUnknown(
+                        "gather RDMA write outcome is permanently unknown");
+                }
                 if (status.ok() && progress.s != TransferStatusEnum::COMPLETED)
                     status = result;
+            }
+            if (status.ok() &&
+                progress.s == TransferStatusEnum::OUTCOME_UNKNOWN) {
+                slot.outcome_unknown = true;
+                return Status::BatchOutcomeUnknown(
+                    "gather RDMA write outcome is permanently unknown");
             }
             if (status.ok() && (progress.s == TransferStatusEnum::COMPLETED ||
                                 progress.s == TransferStatusEnum::FAILED)) {
                 if (progress.s == TransferStatusEnum::FAILED)
                     result = Status::Socket("gather RDMA write failed");
                 auto released = engine_->freeBatchID(slot.batch);
+                if (released.IsBatchOutcomeUnknown()) {
+                    slot.outcome_unknown = true;
+                    return released;
+                }
                 // Physical completion was confirmed above. Deferred cleanup
                 // may still own TE bookkeeping, but never poll that invalid
                 // handle again. These writes have no user callbacks.
@@ -347,6 +469,10 @@ class GatherReadService::Impl {
             destination_segment.empty() || destination_segment.size() > 1024)
             return rejected("invalid gather request");
         for (const auto& range : target.ranges) {
+            if (sourceRangeQuarantined(range.offset, range.length))
+                return rejected(
+                    "source range is quarantined after an unknown write "
+                    "outcome");
             const auto upper = sources_.upper_bound(range.offset);
             if (upper == sources_.begin())
                 return rejected("source not mounted");
@@ -363,6 +489,22 @@ class GatherReadService::Impl {
         if (bytes > byte_budget)
             return rejected("batch size out of bounds");
         return std::nullopt;
+    }
+
+    bool sourceRangeQuarantined(uint64_t offset, uint64_t length) const {
+        std::lock_guard<std::mutex> lock(quarantined_sources_mutex_);
+        return std::any_of(quarantined_sources_.begin(),
+                           quarantined_sources_.end(),
+                           [&](const GatherReadRange& q) {
+                               return rangesOverlap(q.offset, q.length, offset,
+                                                    length);
+                           });
+    }
+
+    void quarantineSourceRanges(const std::vector<GatherReadRange>& ranges) {
+        std::lock_guard<std::mutex> lock(quarantined_sources_mutex_);
+        quarantined_sources_.insert(quarantined_sources_.end(), ranges.begin(),
+                                    ranges.end());
     }
 
     // Destination segment opened once per batch instead of once per target.
@@ -422,17 +564,32 @@ class GatherReadService::Impl {
         if (target.ranges.size() > options_.max_ranges ||
             destination_segment.empty() || destination_segment.size() > 1024)
             return rejected("invalid gather request");
+        if (!hasHealthyHca())
+            return {GatherReadCompletion::Unknown,
+                    "owner data plane unavailable: no healthy RDMA HCA", 0};
 
         // Wait for a free worker WITHOUT holding sources_mutex_: a queued
         // request may wait up to queue_timeout_ and removeSource() must not be
         // blocked behind that wait.
-        Worker* worker = acquireWorker();
-        if (!worker) return rejected("gather service busy");
+        std::shared_ptr<Worker> worker = acquireWorker();
+        if (!worker) {
+            if (!hasHealthyHca() || !hasHealthyWorker())
+                return {GatherReadCompletion::Unknown,
+                        "owner data plane unavailable: no healthy RDMA HCA or "
+                        "gather worker", 0};
+            return rejected("gather service busy");
+        }
         struct Release {
             Impl* self;
-            Worker* worker;
-            ~Release() { self->releaseWorker(worker); }
+            std::shared_ptr<Worker> worker;
+            ~Release() {
+                if (!worker->quarantined.load(std::memory_order_acquire))
+                    self->releaseWorker(worker);
+            }
         } release{this, worker};
+        if (!hasHealthyHca())
+            return {GatherReadCompletion::Unknown,
+                    "owner data plane unavailable: no healthy RDMA HCA", 0};
 
         // Hold sources_mutex_ for the entire transfer so removeSource() waits
         // for the DMA to drain before releasing backing memory. Sources cannot
@@ -457,18 +614,32 @@ class GatherReadService::Impl {
         const auto segment = destination->handle;
 
         auto descriptor = engine_->getMetadata()->getSegmentDescByID(segment);
-        if (!descriptor || !IsOwnerPushProtocol(descriptor->protocol) ||
-            !engine_->getTransport(descriptor->protocol))
+        if (!descriptor || !IsOwnerPushProtocol(descriptor->protocol))
             return rejected(
                 "gather requires an owner-push destination and transport");
+        auto* transport = engine_->getTransport(descriptor->protocol);
+        if (!transport)
+            return rejected(
+                "gather requires an owner-push destination and transport");
+        if (!transport->hasUsableDevice())
+            return {GatherReadCompletion::Unknown,
+                    "owner data plane unavailable: no healthy RDMA HCA", 0};
 
-        // No allocations after the first write: all slots and request vectors
-        // are persistent. Every exit drains all writes before reusing staging.
+        // All slots and request vectors are persistent, so the normal path
+        // allocates nothing after the first write. Every exit drains all writes
+        // before reusing staging; only the fatal quarantine path replenishes
+        // the worker pool.
         struct Drain {
             Impl* self;
-            Worker* worker;
+            std::shared_ptr<Worker> worker;
             ~Drain() {
-                for (auto& slot : worker->slots) self->drain(slot);
+                if (worker->quarantined.load(std::memory_order_acquire)) return;
+                for (auto& slot : worker->slots) {
+                    if (self->drain(slot).IsBatchOutcomeUnknown()) {
+                        self->retireWorker(worker);
+                        break;
+                    }
+                }
             }
         } drain_on_exit{this, worker};
         // Allocate completion bookkeeping before publishing any writes. A
@@ -477,6 +648,10 @@ class GatherReadService::Impl {
                                     target.ranges.size() + 2);
         auto finish = [&](Slot& slot) {
             auto status = drain(slot);
+            if (status.IsBatchOutcomeUnknown()) {
+                retireWorker(worker);
+                return status;
+            }
             if (slot.submitted && status.ok()) completed[slot.chunk] = true;
             slot.submitted = false;
             return status;
@@ -492,6 +667,14 @@ class GatherReadService::Impl {
             auto& slot = worker->slots[slot_index];
             result = finish(slot);
             if (!result.ok()) break;
+            if (!hasHealthyHca()) {
+                // Drain whatever was already submitted; only a slot that
+                // actually loses completion visibility is outcome-unknown.
+                // A transient all-HCA pause must not quarantine source ranges.
+                result = Status::Context(
+                    "owner data plane became unavailable during gather write");
+                break;
+            }
             const size_t chunk = chunk_index;
             void* source = nullptr;
             size_t n = 0;
@@ -559,9 +742,27 @@ class GatherReadService::Impl {
             written += n;
             ++chunk_index;
         }
+        // Drain every slot even after an unknown result: slots that completed
+        // on a healthy HCA can still release their batch, while any slot tied
+        // to the quarantined HCA is independently marked outcome-unknown and
+        // retained by drain().
         for (auto& slot : worker->slots) {
             auto status = finish(slot);
-            if (!status.ok() && result.ok()) result = status;
+            if (status.IsBatchOutcomeUnknown()) {
+                result = status;
+            } else if (!status.ok() && result.ok()) {
+                result = status;
+            }
+        }
+        if (result.IsBatchOutcomeUnknown())
+            retireWorker(worker);
+        if (result.IsBatchOutcomeUnknown() ||
+            worker->quarantined.load(std::memory_order_acquire)) {
+            quarantineSourceRanges(target.ranges);
+            if (!result.IsBatchOutcomeUnknown())
+                result = Status::BatchOutcomeUnknown(
+                    "gather RDMA write outcome is permanently unknown");
+            return {GatherReadCompletion::Unknown, result.ToString(), 0};
         }
         if (result.ok()) return {GatherReadCompletion::Completed, {}, bytes};
         GatherReadResult failure{GatherReadCompletion::FailedDrained,
@@ -793,13 +994,17 @@ class GatherReadService::Impl {
     std::shared_ptr<TransferEngine> engine_;
     std::shared_mutex sources_mutex_;
     std::map<uint64_t, uint64_t> sources_;
+    mutable std::mutex quarantined_sources_mutex_;
+    // Ranges that may still be the source of an uncompleted owner WRITE. They
+    // are never validated, reused, or unmounted for the rest of this process.
+    std::vector<GatherReadRange> quarantined_sources_;
     GatherReadOptions options_;
-    std::mutex workers_mutex_;
+    mutable std::mutex workers_mutex_;
     std::condition_variable workers_cv_;
     std::chrono::milliseconds queue_timeout_{3000};
     int fail_after_chunks_ = -1;
     std::string owner_name_;
-    std::vector<std::unique_ptr<Worker>> workers_;
+    std::vector<std::shared_ptr<Worker>> workers_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
 };
 
@@ -813,9 +1018,22 @@ void GatherReadService::addSource(void* base, size_t bytes) {
 }
 void GatherReadService::removeSource(void* base) {
     std::unique_lock lock(impl_->sources_mutex_);
-    impl_->sources_.erase(reinterpret_cast<uint64_t>(base));
+    const auto address = reinterpret_cast<uint64_t>(base);
+    auto it = impl_->sources_.find(address);
+    if (it == impl_->sources_.end()) return;
+    if (impl_->sourceRangeQuarantined(address, it->second)) {
+        LOG(ERROR) << "Refusing to remove gather source at " << base
+                   << " size=" << it->second
+                   << ": range is quarantined after an unknown RDMA write "
+                      "outcome; retaining backing allocation";
+        return;
+    }
+    impl_->sources_.erase(it);
 }
 GatherReadService::~GatherReadService() = default;
+bool GatherReadService::healthy() const {
+    return impl_->hasHealthyHca() && impl_->hasHealthyWorker();
+}
 void GatherReadService::start(const std::string& address, uint16_t port) {
     if (impl_->server_)
         throw std::logic_error("gather service already started");
@@ -839,8 +1057,14 @@ uint16_t GatherReadService::port() const {
 struct GatherReadOperation::State {
     std::promise<GatherReadResult> promise;
     std::shared_future<GatherReadResult> future = promise.get_future().share();
+    std::mutex lifetime_mutex;
     std::shared_ptr<void> lifetime;
     GatherRequest request;
+
+    std::shared_ptr<void> TakeLifetime() {
+        std::lock_guard<std::mutex> lock(lifetime_mutex);
+        return std::move(lifetime);
+    }
 };
 GatherReadOperation::GatherReadOperation(std::shared_ptr<State> state)
     : state_(std::move(state)) {}
@@ -853,13 +1077,22 @@ GatherReadResult GatherReadOperation::waitFor(
         return {GatherReadCompletion::Pending, "gather read still pending", 0};
     return wait();
 }
+void GatherReadOperation::quarantineDestination() {
+    if (state_) QuarantineDestinationLifetime(state_->TakeLifetime());
+}
 
 struct GatherReadBatchOperation::State {
     std::promise<GatherReadBatchResult> promise;
     std::shared_future<GatherReadBatchResult> future =
         promise.get_future().share();
+    std::mutex lifetime_mutex;
     std::shared_ptr<void> lifetime;
     GatherRequest request;
+
+    std::shared_ptr<void> TakeLifetime() {
+        std::lock_guard<std::mutex> lock(lifetime_mutex);
+        return std::move(lifetime);
+    }
 };
 GatherReadBatchOperation::GatherReadBatchOperation(std::shared_ptr<State> state)
     : state_(std::move(state)) {}
@@ -875,6 +1108,9 @@ GatherReadBatchResult GatherReadBatchOperation::waitFor(
         return result;
     }
     return wait();
+}
+void GatherReadBatchOperation::quarantineDestination() {
+    if (state_) QuarantineDestinationLifetime(state_->TakeLifetime());
 }
 
 class GatherReadClient::Impl {
@@ -1002,9 +1238,25 @@ GatherReadOperation GatherReadClient::submitReservedGatherRead(
                                     "gather RPC failed; retain destination "
                                     "until owner is quiescent",
                                     0};
+            bool control_lost = response.hasError();
             if (!response.hasError()) {
                 auto& value = response.value();
-                if (value.has_value()) result = std::move(value.value());
+                if (value.has_value())
+                    result = std::move(value.value());
+                else
+                    control_lost = true;
+            }
+            if (!control_lost &&
+                result.completion == GatherReadCompletion::Unknown) {
+                // The owner explicitly reported that its HCA is quarantined.
+                // The control connection is alive, so fencing cannot make the
+                // DMA outcome more certain; fail immediately and retain the
+                // destination for the process lifetime.
+                QuarantineDestinationLifetime(state->TakeLifetime());
+                impl->poisoned.store(true);
+                impl->release();
+                state->promise.set_value(std::move(result));
+                return;
             }
             if (result.completion == GatherReadCompletion::SessionExpired)
                 impl->poisoned.store(true);
@@ -1038,6 +1290,16 @@ GatherReadOperation GatherReadClient::submitReservedGatherRead(
                                     state->promise.set_value(std::move(*fenced));
                                 return;
                             }
+                            if (fenced &&
+                                fenced->completion ==
+                                    GatherReadCompletion::Unknown) {
+                                QuarantineDestinationLifetime(
+                                    state->TakeLifetime());
+                                impl->release();
+                                if (!reported)
+                                    state->promise.set_value(std::move(*fenced));
+                                return;
+                            }
                         }
                         // Safe synchronous semantics: an unreachable/restarted
                         // owner cannot authorize reuse of the destination.
@@ -1047,6 +1309,8 @@ GatherReadOperation GatherReadClient::submitReservedGatherRead(
                                 << "Gather fence budget exhausted; releasing "
                                    "the caller, destination stays retained "
                                    "until the owner is quiet";
+                            QuarantineDestinationLifetime(
+                                state->TakeLifetime());
                             state->promise.set_value(
                                 {GatherReadCompletion::Unknown,
                                  "gather fence timed out; destination retained "
@@ -1149,9 +1413,21 @@ GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
             result.completion = GatherReadCompletion::Unknown;
             result.error = "gather batch RPC failed; retain destinations "
                            "until owner is quiescent";
+            bool control_lost = response.hasError();
             if (!response.hasError()) {
                 auto& value = response.value();
-                if (value.has_value()) result = std::move(value.value());
+                if (value.has_value())
+                    result = std::move(value.value());
+                else
+                    control_lost = true;
+            }
+            if (!control_lost &&
+                result.completion == GatherReadCompletion::Unknown) {
+                QuarantineDestinationLifetime(state->TakeLifetime());
+                impl->poisoned.store(true);
+                impl->release();
+                state->promise.set_value(std::move(result));
+                return;
             }
             if (result.completion == GatherReadCompletion::SessionExpired)
                 impl->poisoned.store(true);
@@ -1185,6 +1461,16 @@ GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
                                     state->promise.set_value(std::move(*fenced));
                                 return;
                             }
+                            if (fenced &&
+                                fenced->completion ==
+                                    GatherReadCompletion::Unknown) {
+                                QuarantineDestinationLifetime(
+                                    state->TakeLifetime());
+                                impl->release();
+                                if (!reported)
+                                    state->promise.set_value(std::move(*fenced));
+                                return;
+                            }
                         }
                         if (!reported && std::chrono::steady_clock::now() >=
                                              deadline) {
@@ -1197,6 +1483,8 @@ GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
                             pending.error =
                                 "gather batch fence timed out; destinations "
                                 "retained until the owner is quiescent";
+                            QuarantineDestinationLifetime(
+                                state->TakeLifetime());
                             state->promise.set_value(std::move(pending));
                             reported = true;
                         }
@@ -1240,11 +1528,13 @@ class WriteReadOperationState : public mooncake::OperationState {
             if (result_) return;
         }
         auto result = operation_.waitFor(OwnerPushExecTimeout());
-        if (result.completion == GatherReadCompletion::Pending)
+        if (result.completion == GatherReadCompletion::Pending) {
+            operation_.quarantineDestination();
             result = {GatherReadCompletion::Unknown,
                       "owner-push execution timed out; destination retained "
                       "until the owner is quiescent",
                       0};
+        }
         finish(result);
     }
 
@@ -1312,6 +1602,7 @@ class WriteReadBatchOperationState : public mooncake::OperationState {
         }
         auto result = operation_.waitFor(OwnerPushExecTimeout());
         if (result.completion == GatherReadCompletion::Pending) {
+            operation_.quarantineDestination();
             GatherReadBatchResult pending;
             pending.completion = GatherReadCompletion::Unknown;
             pending.error =

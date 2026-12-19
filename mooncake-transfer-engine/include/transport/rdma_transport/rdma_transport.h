@@ -236,6 +236,11 @@ class RdmaTransport : public Transport {
 
     bool supportsParallelBatchSubmit() const override { return true; }
 
+    // True when at least one opened HCA remains available for data traffic.
+    // Quarantined HCAs stay in context_list_ so index-based metadata remains
+    // stable, but are excluded from every new selection and health decision.
+    bool hasUsableDevice() const override;
+
    private:
     std::vector<std::shared_ptr<RdmaContext>> context_list_;
     std::atomic<bool> notify_running_{false};
