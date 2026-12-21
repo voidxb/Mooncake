@@ -505,6 +505,9 @@ void queueHandshakeSlice(FakeRdmaPeer &peer, const std::string &peer_nic_path,
     task = Transport::TransferTask();
     slice.task = &task;
     slice.status = Transport::Slice::PENDING;
+    // A stack slice can be reused by a later attempt; start each logical
+    // submission with a fresh one-shot terminal claim.
+    slice.terminal_state = 0;
     slice.peer_nic_path = peer_nic_path;
     slice.rdma.retry_cnt = 0;
     slice.rdma.max_retry_cnt = 8;

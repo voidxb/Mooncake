@@ -813,6 +813,7 @@ bool WorkerPool::quarantineContext(const std::string &reason,
     {
         std::lock_guard<std::mutex> lock(context_state_lock_);
         breaker_reactivate_after_ns_ = 0;
+        context_failure_count_.store(0, std::memory_order_relaxed);
         recovery_activate_after_ns_.store(0, std::memory_order_relaxed);
         context_disabling_event_.store(-1, std::memory_order_relaxed);
     }

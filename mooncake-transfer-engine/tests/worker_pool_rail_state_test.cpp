@@ -310,10 +310,13 @@ class WorkerPoolRailStateTest : public ::testing::Test {
         transport_ = std::make_unique<RdmaTransport>();
         RdmaTransportTestPeer::bindMetadata(*transport_, metadata_,
                                             "rail-state-test");
-        context_ = std::make_unique<RdmaContext>(*transport_, "unused");
-        // Always fails, on any host, because no device is named "unused". It
-        // still creates the endpoint store, which the monitor tick can touch
-        // in the window before it is stopped below.
+        static std::atomic<uint64_t> next_device{0};
+        const std::string device_name =
+            "rail-state-test-" + std::to_string(next_device.fetch_add(1));
+        context_ = std::make_unique<RdmaContext>(*transport_, device_name);
+        // Always fails, on any host, because the synthetic device does not
+        // exist. Use a unique name per fixture so permanent process quarantine
+        // from one fatal-event test cannot affect the next test.
         context_->construct();
         worker_pool_ = std::make_unique<WorkerPool>(*context_);
         WorkerPoolTestPeer::stopWorkers(*worker_pool_);

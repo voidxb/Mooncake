@@ -1459,7 +1459,8 @@ TEST_F(TransportTest, ZeroGraceKeepsImmediateDeferral) {
 }
 
 TEST_F(TransportTest, OutcomeUnknownPreventsBatchRelease) {
-    MultiTransport multi_transport(nullptr, "outcome-unknown-test:1234");
+    std::string server_name = "outcome-unknown-test:1234";
+    MultiTransport multi_transport(nullptr, server_name);
 
     // Keep the batch descriptor on the stack: freeBatchID must return before
     // deleting it, so this also proves the unknown path never deletes or calls
@@ -1490,8 +1491,9 @@ TEST_F(TransportTest, OutcomeUnknownPreventsBatchRelease) {
     EXPECT_EQ(batch_status.s, Transport::TransferStatusEnum::OUTCOME_UNKNOWN);
 
     bool before_delete_called = false;
-    Status free_status = multi_transport.freeBatchID(
-        batch.id, [&] { before_delete_called = true; });
+    Status free_status = TransferEngineImplTestPeer::freeBatchWithCallback(
+        multi_transport, batch.id,
+        [&] { before_delete_called = true; });
     EXPECT_TRUE(free_status.IsBatchOutcomeUnknown());
     EXPECT_FALSE(before_delete_called);
 }
