@@ -272,7 +272,7 @@ class GatherReadService::Impl {
             options.chunk_bytes > (16ULL << 20) || !options.pipeline_depth ||
             options.pipeline_depth > 8 || !options.max_ranges ||
             options.max_ranges > 131072 || !options.max_bytes ||
-            options.max_bytes > (8ULL << 30)) {
+            options.max_bytes > kMaxGatherBatchBytes) {
             throw std::invalid_argument(
                 "invalid gather service configuration (classic TE required)");
         }
@@ -1435,7 +1435,7 @@ GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
             target_bytes += range.length;
         }
         if (target.ranges.size() > 131072 ||
-            target_bytes > (8ULL << 30) - total_bytes ||
+            target_bytes > kMaxGatherBatchBytes - total_bytes ||
             (target_bytes && !target.destination))
             return reject_batch("invalid gather target or request size");
         total_bytes += target_bytes;
@@ -1736,6 +1736,65 @@ std::optional<mooncake::TransferFuture> MakeWriteReadBatchFuture(
     return mooncake::TransferFuture(
         std::make_shared<WriteReadBatchOperationState>(std::move(*operation),
                                                        std::move(fallback)));
+}
+
+std::optional<TransferFuture> SubmitBoundedGatherReadBatches(
+    const std::vector<TransferSubmitter::WriteReadBatchTarget>& targets,
+    const std::function<std::optional<TransferFuture>(
+        const std::vector<GatherReadTarget>&, bool unsplit)>& submit) {
+    if (targets.empty()) return std::nullopt;
+
+    // Plan the whole request before any WRITE. A single target that cannot
+    // fit must not leave earlier targets partially written.
+    std::vector<size_t> batch_ends;
+    size_t begin = 0;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto length = targets[i].length;
+        if (length > kMaxGatherBatchBytes) {
+            LOG(WARNING) << "Owner-push target exceeds the batch byte limit";
+            return MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+        }
+        if (i - begin == kDefaultGatherBatchTargets ||
+            length > kMaxGatherBatchBytes - bytes) {
+            batch_ends.push_back(i);
+            begin = i;
+            bytes = 0;
+        }
+        bytes += length;
+    }
+    batch_ends.push_back(targets.size());
+
+    std::vector<GatherReadTarget> batch;
+    begin = 0;
+    for (size_t end : batch_ends) {
+        batch.clear();
+        batch.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            const auto& target = targets[i];
+            batch.push_back({reinterpret_cast<uint64_t>(target.destination),
+                             target.capacity,
+                             {{target.source_offset, target.length}},
+                             target.direct ? uint8_t{1} : uint8_t{0}});
+        }
+        auto future = submit(batch, batch_ends.size() == 1);
+        if (!future) {
+            // No replay on the original destination after any child ran.
+            if (begin != 0) {
+                LOG(WARNING) << "Owner-push could not submit a later child";
+                return MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+            }
+            return std::nullopt;
+        }
+        if (end == targets.size()) return future;
+
+        // Do not run another child on failure (including unknown completion).
+        // The existing future handles the child's admission lease and fencing.
+        auto result = future->get();
+        if (result != ErrorCode::OK) return MakeFailedReadFuture(result);
+        begin = end;
+    }
+    return std::nullopt;
 }
 
 namespace {

@@ -130,6 +130,9 @@ struct GatherReadBatchResult {
     }
 };
 
+inline constexpr size_t kDefaultGatherBatchTargets = 16384;
+inline constexpr uint64_t kMaxGatherBatchBytes = 8ULL << 30;
+
 struct GatherReadOptions {
     size_t workers = 8;
     // RPC threads are intentionally decoupled from data workers so a busy
@@ -139,11 +142,11 @@ struct GatherReadOptions {
     size_t chunk_bytes = 512 * 1024;
     size_t pipeline_depth = 2;
     size_t max_ranges = 131072;
-    size_t max_bytes = 8ULL * 1024 * 1024 * 1024;
+    size_t max_bytes = kMaxGatherBatchBytes;
     // Upper bound on targets accepted in one batch RPC and on the aggregate
     // range count / byte budget across all targets. Prevents a single client
     // from turning one owner queue slot into an unbounded request.
-    size_t max_batch_targets = 16384;
+    size_t max_batch_targets = kDefaultGatherBatchTargets;
 };
 
 // Store-owned service for mounted CPU segments. removeSource waits for active
@@ -281,6 +284,14 @@ std::optional<mooncake::TransferFuture> MakeWriteReadFuture(
 std::optional<mooncake::TransferFuture> MakeWriteReadBatchFuture(
     std::optional<GatherReadBatchOperation> operation,
     std::function<std::optional<mooncake::TransferFuture>()> fallback);
+
+// Ordinary BatchGet targets each contain one source range. Submit at most one
+// child RPC at a time; a split request may not replay a partly written batch.
+// The callback's boolean is true only when submitting an unsplit request.
+std::optional<TransferFuture> SubmitBoundedGatherReadBatches(
+    const std::vector<TransferSubmitter::WriteReadBatchTarget>& targets,
+    const std::function<std::optional<TransferFuture>(
+        const std::vector<GatherReadTarget>&, bool unsplit)>& submit);
 
 // A completed TransferFuture carrying an error. Used by strict read-via-write
 // mode when no owner-push operation can be submitted.
