@@ -1269,24 +1269,20 @@ void Client::InitTransferSubmitter() {
                     targets,
                 const TransferSubmitter::WriteReadFallback& fallback)
                 -> std::optional<TransferFuture> {
-                std::vector<store::GatherReadTarget> gather_targets;
-                gather_targets.reserve(targets.size());
-                for (const auto& target : targets) {
-                    gather_targets.push_back(
-                        {reinterpret_cast<uint64_t>(target.destination),
-                         target.capacity,
-                         {{target.source_offset, target.length}},
-                         target.direct ? uint8_t{1} : uint8_t{0}});
-                }
-                auto operation =
-                    SubmitGatherReadBatch(endpoint, gather_targets);
-                if (!operation)
-                    return strict ? store::MakeFailedReadFuture(
-                                        ErrorCode::TRANSFER_FAIL)
-                                  : std::nullopt;
-                return store::MakeWriteReadBatchFuture(
-                    std::move(*operation),
-                    strict ? TransferSubmitter::WriteReadFallback{} : fallback);
+                auto result = store::SubmitBoundedGatherReadBatches(
+                    targets,
+                    [&](const std::vector<store::GatherReadTarget>& batch,
+                        bool unsplit) {
+                        return store::MakeWriteReadBatchFuture(
+                            SubmitGatherReadBatch(endpoint, batch),
+                            !strict && unsplit
+                                ? fallback
+                                : TransferSubmitter::WriteReadFallback{});
+                    });
+                if (!result && strict)
+                    return store::MakeFailedReadFuture(
+                        ErrorCode::TRANSFER_FAIL);
+                return result;
             });
     }
 }

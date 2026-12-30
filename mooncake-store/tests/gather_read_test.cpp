@@ -653,6 +653,122 @@ TEST(GatherReadPolicyTest, FailedFutureCarriesError) {
     EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
 }
 
+namespace {
+class BatchChildResult : public OperationState {
+   public:
+    explicit BatchChildResult(bool& waited) : waited_(waited) {}
+    bool is_completed() override { return result_.has_value(); }
+    void wait_for_completion() override {
+        waited_ = true;
+        result_ = ErrorCode::OK;
+    }
+    TransferStrategy get_strategy() const override {
+        return TransferStrategy::TRANSFER_ENGINE;
+    }
+
+   private:
+    bool& waited_;
+};
+
+using BatchTarget = TransferSubmitter::WriteReadBatchTarget;
+}  // namespace
+
+TEST(GatherReadBatchSplitTest, SplitsAfterTheTargetLimitAndPreservesOrder) {
+    char dst;
+    bool waited = false;
+    std::vector<BatchTarget> targets(kDefaultGatherBatchTargets,
+                                     {0, 1, &dst, 1, true});
+    std::vector<size_t> counts;
+    bool expect_unsplit = true;
+    const auto submit = [&](const auto& batch, bool unsplit) {
+        EXPECT_EQ(unsplit, expect_unsplit);
+        EXPECT_EQ(batch.front().ranges.front().offset,
+                  counts.empty() ? 0 : kDefaultGatherBatchTargets);
+        EXPECT_EQ(batch.front().destination, reinterpret_cast<uint64_t>(&dst));
+        if (!counts.empty()) EXPECT_TRUE(waited);
+        counts.push_back(batch.size());
+        return TransferFuture(std::make_shared<BatchChildResult>(waited));
+    };
+    auto exact = SubmitBoundedGatherReadBatches(targets, submit);
+    ASSERT_TRUE(exact);
+    EXPECT_EQ(counts, (std::vector<size_t>{kDefaultGatherBatchTargets}));
+    EXPECT_FALSE(waited);
+
+    counts.clear();
+    expect_unsplit = false;
+    targets.push_back({kDefaultGatherBatchTargets, 1, &dst, 1, true});
+    auto split = SubmitBoundedGatherReadBatches(targets, submit);
+    ASSERT_TRUE(split);
+    EXPECT_EQ(counts, (std::vector<size_t>{kDefaultGatherBatchTargets, 1}));
+    EXPECT_FALSE(split->isReady());
+    EXPECT_EQ(split->get(), ErrorCode::OK);
+}
+
+TEST(GatherReadBatchSplitTest, SplitsByBytesAndPrevalidatesOversizedTargets) {
+    char dst;
+    bool waited = false;
+    std::vector<BatchTarget> targets{
+        {0, kMaxGatherBatchBytes - 1, &dst, kMaxGatherBatchBytes - 1, true},
+        {0, 1, &dst, 1, true}};
+    std::vector<uint64_t> bytes;
+    const auto submit = [&](const auto& batch, bool unsplit) {
+        EXPECT_EQ(unsplit, batch.size() == 2);
+        uint64_t total = 0;
+        for (const auto& target : batch) total += target.ranges.front().length;
+        bytes.push_back(total);
+        return TransferFuture(std::make_shared<BatchChildResult>(waited));
+    };
+    ASSERT_TRUE(SubmitBoundedGatherReadBatches(targets, submit));
+    EXPECT_EQ(bytes, (std::vector<uint64_t>{kMaxGatherBatchBytes}));
+    bytes.clear();
+    targets[1].capacity = targets[1].length = 2;
+    ASSERT_TRUE(SubmitBoundedGatherReadBatches(targets, submit));
+    EXPECT_EQ(bytes, (std::vector<uint64_t>{kMaxGatherBatchBytes - 1, 2}));
+
+    bytes.clear();
+    targets[1].capacity = targets[1].length = kMaxGatherBatchBytes + 1;
+    auto result = SubmitBoundedGatherReadBatches(targets, submit);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_TRUE(bytes.empty());
+}
+
+TEST(GatherReadBatchSplitTest, StopsOnFailureAndCannotReplayAfterAWrite) {
+    char dst;
+    std::vector<BatchTarget> targets(kDefaultGatherBatchTargets + 1,
+                                     {0, 1, &dst, 1, true});
+    size_t submissions = 0;
+    auto failed =
+        SubmitBoundedGatherReadBatches(targets, [&](const auto&, bool unsplit) {
+            EXPECT_FALSE(unsplit);
+            ++submissions;
+            return MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+        });
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(failed->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(submissions, 1);
+
+    bool waited = false;
+    submissions = 0;
+    auto unavailable = SubmitBoundedGatherReadBatches(
+        targets,
+        [&](const auto&, bool unsplit) -> std::optional<TransferFuture> {
+            EXPECT_FALSE(unsplit);
+            if (++submissions == 2) {
+                EXPECT_TRUE(waited);
+                return std::nullopt;
+            }
+            return TransferFuture(std::make_shared<BatchChildResult>(waited));
+        });
+    ASSERT_TRUE(unavailable);
+    EXPECT_EQ(unavailable->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(submissions, 2);
+
+    auto not_started = SubmitBoundedGatherReadBatches(
+        targets, [](const auto&, bool) { return std::nullopt; });
+    EXPECT_FALSE(not_started);
+}
+
 TEST(GatherReadResultTest,
      PartialCompletionIsWireCompatibleAndRequiresWholeSpan) {
     LegacyGatherReadResult legacy{GatherReadCompletion::FailedDrained, "failed",
